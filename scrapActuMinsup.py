@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import os
 import re
 from urllib.parse import urljoin
 
@@ -54,7 +55,8 @@ async def main():
     toutes_les_actualites = []
 
     browser_config = BrowserConfig(
-        headless=False,
+        headless=os.getenv("CRAWL4AI_HEADLESS", "false").strip().lower()
+        in {"1", "true", "yes"},
         ignore_https_errors=True,
         user_agent=(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -236,6 +238,7 @@ async def main():
 
     except Exception:
         logger.exception("Erreur inattendue pendant le scraping MINESUP")
+        raise
 
     def article_key(article):
         source_url = normalize_url(article.get("sourceUrl"))
@@ -264,7 +267,7 @@ async def main():
             "Échec de l’enregistrement dans MongoDB. "
             "Vérifie MONGODB_URI, la connexion réseau et l’accès à la base."
         )
-        return
+        raise
 
     logger.info(
         "%d actualité(s) MINESUP traitée(s) dans MongoDB",
@@ -279,3 +282,4 @@ if __name__ == "__main__":
         logger.warning("Scraping interrompu par l’utilisateur")
     except Exception:
         logger.exception("Erreur inattendue pendant l’exécution")
+        raise

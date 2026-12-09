@@ -445,6 +445,7 @@ async def collect():
 
     except Exception:
         logger.exception("Erreur générale pendant la collecte")
+        raise
 
     unique = {}
     for item in items:
@@ -503,7 +504,7 @@ async def main():
             "Échec de l’enregistrement dans MongoDB. "
             "Vérifie MONGODB_URI, la connexion réseau et l’accès à la base."
         )
-        return
+        raise
 
     logger.info(
         "Scraping terminé : %d session(s), %d source(s), "
@@ -521,3 +522,4 @@ if __name__ == "__main__":
         logger.warning("Scraping interrompu par l’utilisateur")
     except Exception:
         logger.exception("Erreur inattendue pendant l’exécution")
+        raise

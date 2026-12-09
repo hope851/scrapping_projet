@@ -681,7 +681,7 @@ async def main():
 
     except Exception:
         logger.exception("Erreur inattendue du navigateur ou du scraping")
-        return
+        raise
 
     records = []
 
@@ -818,7 +818,7 @@ async def main():
             "Échec de l’enregistrement dans MongoDB. "
             "Vérifie MONGODB_URI, la connexion réseau et l’accès à la base."
         )
-        return
+        raise
 
     logger.info("Nombre d’EES traités et enregistrés : %d", len(records))
 
@@ -830,3 +830,4 @@ if __name__ == "__main__":
         logger.warning("Traitement interrompu par l’utilisateur")
     except Exception:
         logger.exception("Erreur inattendue pendant l’exécution")
+        raise

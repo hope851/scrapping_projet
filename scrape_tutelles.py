@@ -94,10 +94,9 @@ async def main():
     records, evidence = await collect()
 
     if not records:
-        logger.warning(
+        raise RuntimeError(
             "Aucune donnée collectée ; l’enregistrement MongoDB est ignoré."
         )
-        return
 
     key_function = lambda item: make_document_id(
         "tutelle",
@@ -112,7 +111,7 @@ async def main():
             "Échec de l’enregistrement dans MongoDB. "
             "Vérifie MONGODB_URI, la connexion réseau et l’accès à la base."
         )
-        return
+        raise
 
     logger.info(
         "Traitement terminé : %d tutelle(s) enregistrée(s), "
@@ -129,3 +128,4 @@ if __name__ == "__main__":
         logger.warning("Traitement interrompu par l’utilisateur")
     except Exception:
         logger.exception("Erreur inattendue pendant l’exécution")
+        raise

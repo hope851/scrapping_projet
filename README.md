@@ -54,6 +54,16 @@ le projet dans Vercel, puis déploie-le sans changer le répertoire racine.
 Vercel installera les dépendances de `requirements.txt` et utilisera Python
 3.12.
 
+Pour démarrer l’API en local depuis PowerShell :
+
+```powershell
+.\venv\Scripts\python.exe -m pip install -r requirements.txt
+.\venv\Scripts\python.exe -m uvicorn api.index:app --reload
+```
+
+Ouvre ensuite `http://127.0.0.1:8000/docs` pour essayer les routes ou
+`http://127.0.0.1:8000/health` pour vérifier que l’API répond.
+
 Après le déploiement :
 
 - `/` renvoie l’état de l’API ;
@@ -67,3 +77,25 @@ sur un hébergement adapté aux tâches longues ; installe alors aussi
 `requirements-scraper.txt` et configure `MONGODB_URI` et, si nécessaire,
 `MONGODB_DATABASE` dans l’environnement du worker. Les fichiers Vercel
 excluent l’environnement virtuel et les artefacts locaux du déploiement.
+
+## Exécuter les scrapers avec GitHub Actions
+
+Le workflow `.github/workflows/scraping.yml` peut être lancé manuellement
+depuis l’onglet **Actions** du dépôt GitHub ou automatiquement chaque jour à
+02 h, heure du Cameroun (01 h UTC). Il installe Python, Crawl4AI et Chromium,
+puis exécute les cinq scripts l’un après l’autre.
+
+Avant le premier lancement, dans **Settings > Secrets and variables > Actions** :
+
+- crée le secret `MONGODB_URI` avec l’URI MongoDB ;
+- crée le secret `OPENAI_API_KEY` ou `LLM_API_TOKEN` pour l’extraction des
+  concours. Le script utilise le fournisseur LLM configuré dans
+  `LLM_PROVIDER` (OpenAI par défaut) ; son utilisation peut être payante ;
+- facultativement, crée la variable `MONGODB_DATABASE`. Sans elle, les scripts
+  utilisent `balepahope_db_user`.
+
+Le navigateur est lancé en mode headless dans Actions. Le workflow peut être
+lancé depuis **Actions > Scraping vers MongoDB > Run workflow** ; ses journaux
+et son résultat sont visibles dans l’exécution. GitHub applique des limites de
+minutes et de durée qui dépendent du dépôt et de son offre. Ne publie jamais
+les URI ou clés API dans le code ou les journaux.
