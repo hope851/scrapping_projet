@@ -1,9 +1,9 @@
 import asyncio
 import json
+import logging
 import os
 import re
-from datetime import datetime, timezone, date
-from pathlib import Path
+from datetime import date
 from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
@@ -15,12 +15,46 @@ from crawl4ai import (
     LLMConfig,
     LLMExtractionStrategy,
 )
-from crawl4ai.processors.pdf import PDFCrawlerStrategy, PDFContentScrapingStrategy
+from crawl4ai.processors.pdf import (
+    PDFCrawlerStrategy,
+    PDFContentScrapingStrategy,
+)
+from mongo_store import make_document_id, store_records
+from record_utils import normalize_text, normalize_url
 
-OUTPUT = Path("json_exports/sessions_admission.json")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger(__name__)
+
+
+COLLECTION = "sessions_admission"
 ARCHIVE_URL = "https://www.minesup.gov.cm/index.php/category/concours/"
-MAX_ARCHIVE_PAGES = int(os.getenv("MAX_ARCHIVE_PAGES", "6"))
-MAX_DOCUMENTS = int(os.getenv("MAX_CONCOURS_DOCUMENTS", "100"))
+
+
+def positive_env_int(name, default):
+    value = os.getenv(name, str(default))
+    try:
+        parsed = int(value)
+        if parsed < 1:
+            raise ValueError
+        return parsed
+    except ValueError:
+        logger.warning(
+            "La variable %s=%r est invalide ; valeur par défaut utilisée : %d",
+            name,
+            value,
+            default,
+        )
+        return default
+
+
+MAX_ARCHIVE_PAGES = positive_env_int("MAX_ARCHIVE_PAGES", 6)
+MAX_DOCUMENTS = positive_env_int("MAX_CONCOURS_DOCUMENTS", 100)
+
 
 SCHEMA = {
     "title": "SessionsAdmission",
@@ -62,6 +96,7 @@ SCHEMA = {
     "required": ["sessions"],
 }
 
+
 INSTRUCTION = """
 Extrais les concours et admissions explicitement décrits dans cette page ou
 ce PDF du MINESUP. N'invente aucune date ou condition. Renvoie les dates au
@@ -80,6 +115,7 @@ def get_markdown(result):
     value = result.markdown or ""
     if isinstance(value, str):
         return value
+
     return (
         getattr(value, "raw_markdown", None)
         or getattr(value, "fit_markdown", None)
@@ -89,16 +125,26 @@ def get_markdown(result):
 
 def parse_extraction(result):
     raw = result.extracted_content or "{}"
+
     try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
         match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
         if not match:
+            logger.warning("La réponse d’extraction ne contient pas de JSON valide")
             return {}
+
         try:
-            return json.loads(match.group(0))
+            parsed = json.loads(match.group(0))
         except json.JSONDecodeError:
+            logger.warning("Le JSON extrait est mal formé")
             return {}
+
+    if not isinstance(parsed, dict):
+        logger.warning("Format d’extraction inattendu : un objet JSON était attendu")
+        return {}
+
+    return parsed
 
 
 def evidence_found(evidence, source_text):
@@ -108,8 +154,11 @@ def evidence_found(evidence, source_text):
 def make_strategy():
     provider = os.getenv("LLM_PROVIDER", "openai/gpt-4o-mini")
     token = os.getenv("LLM_API_TOKEN") or os.getenv("OPENAI_API_KEY")
+
     if provider.startswith("openai/") and not token:
-        raise RuntimeError("Définis OPENAI_API_KEY pour l'extraction des concours.")
+        raise RuntimeError(
+            "Définis OPENAI_API_KEY ou LLM_API_TOKEN pour l’extraction."
+        )
 
     return LLMExtractionStrategy(
         llm_config=LLMConfig(provider=provider, api_token=token),
@@ -142,22 +191,43 @@ async def discover_documents(html_crawler):
         archive_url = archive_queue.pop(0)
         if archive_url in visited_archives:
             continue
+
         visited_archives.add(archive_url)
+        logger.info(
+            "Lecture de l’archive %d/%d : %s",
+            len(visited_archives),
+            MAX_ARCHIVE_PAGES,
+            archive_url,
+        )
 
         config = CrawlerRunConfig(
             cache_mode=CacheMode.BYPASS,
             page_timeout=60000,
             check_robots_txt=True,
         )
-        result = await html_crawler.arun(url=archive_url, config=config)
-        if not result.success:
+
+        try:
+            result = await html_crawler.arun(url=archive_url, config=config)
+        except Exception:
+            logger.exception("Erreur réseau lors du chargement de %s", archive_url)
+            continue
+
+        if not result or not result.success:
+            logger.warning(
+                "Archive indisponible : %s — %s",
+                archive_url,
+                getattr(result, "error_message", "aucun résultat reçu"),
+            )
             continue
 
         soup = BeautifulSoup(result.html or "", "html.parser")
 
         for anchor in soup.select("a[href]"):
             label = anchor.get_text(" ", strip=True)
-            target = urljoin(archive_url, anchor.get("href", "")).split("#", 1)[0]
+            target = urljoin(
+                archive_url,
+                anchor.get("href", ""),
+            ).split("#", 1)[0]
 
             if not is_minesup(target):
                 continue
@@ -174,7 +244,10 @@ async def discover_documents(html_crawler):
             ".entry-title a[href]"
         )
         for anchor in soup.select(selectors):
-            target = urljoin(archive_url, anchor.get("href", "")).split("#", 1)[0]
+            target = urljoin(
+                archive_url,
+                anchor.get("href", ""),
+            ).split("#", 1)[0]
             if is_minesup(target) and not is_pdf(target):
                 articles.append(target)
 
@@ -182,31 +255,44 @@ async def discover_documents(html_crawler):
 
 
 async def extract_from_url(crawler, url, is_pdf=False):
-    strategy = make_strategy()
-    args = {
-        "cache_mode": CacheMode.BYPASS,
-        "page_timeout": 60000,
-        "check_robots_txt": True,
-        "extraction_strategy": strategy,
-    }
-    if is_pdf:
-        args["scraping_strategy"] = PDFContentScrapingStrategy()
+    try:
+        strategy = make_strategy()
+        args = {
+            "cache_mode": CacheMode.BYPASS,
+            "page_timeout": 60000,
+            "check_robots_txt": True,
+            "extraction_strategy": strategy,
+        }
+        if is_pdf:
+            args["scraping_strategy"] = PDFContentScrapingStrategy()
 
-    result = await crawler.arun(
-        url=url,
-        config=CrawlerRunConfig(**args),
-    )
-    if not result.success:
+        result = await crawler.arun(
+            url=url,
+            config=CrawlerRunConfig(**args),
+        )
+        if not result or not result.success:
+            logger.warning(
+                "Extraction échouée pour %s : %s",
+                url,
+                getattr(result, "error_message", "aucun résultat reçu"),
+            )
+            return {}, ""
+
+        return parse_extraction(result), get_markdown(result)
+
+    except Exception:
+        logger.exception("Erreur pendant l’extraction de %s", url)
         return {}, ""
-    return parse_extraction(result), get_markdown(result)
 
 
 def iso_date(value):
     if not value:
         return None
+
     value = str(value).strip()
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
         return None
+
     try:
         date.fromisoformat(value)
         return value
@@ -219,9 +305,10 @@ def make_record(row, url, evidence):
     deadline = iso_date(row.get("limiteDepot"))
     written = iso_date(row.get("dateExamEcrit"))
     oral = iso_date(row.get("dateExamOral"))
-    ees_name = (row.get("nomEes") or "").strip() or None
 
+    ees_name = (row.get("nomEes") or "").strip() or None
     review = []
+
     if not ees_name:
         review.append("Établissement à identifier")
     if not opening:
@@ -257,51 +344,107 @@ async def collect():
     source_urls = []
     notes = []
 
-    async with AsyncWebCrawler(config=BrowserConfig(headless=True)) as html_crawler:
-        articles, pdf_urls = await discover_documents(html_crawler)
-
-        # Crawl des pages d'annonce et repérage de leurs PDF joints.
-        for article_url in articles[:MAX_DOCUMENTS]:
-            config = CrawlerRunConfig(
-                cache_mode=CacheMode.BYPASS,
-                page_timeout=60000,
-                check_robots_txt=True,
-            )
-            page = await html_crawler.arun(url=article_url, config=config)
-            if not page.success:
-                notes.append(f"Article non récupéré : {article_url}")
-                continue
-
-            source_urls.append(article_url)
-            soup = BeautifulSoup(page.html or "", "html.parser")
-            for anchor in soup.select("a[href]"):
-                target = urljoin(article_url, anchor.get("href", "")).split("#", 1)[0]
-                if is_minesup(target) and is_pdf(target):
-                    pdf_urls.append(target)
-
-            data, text = await extract_from_url(html_crawler, article_url)
-            for row in data.get("sessions", []):
-                evidence = (row.get("preuve") or "").strip()
-                if row.get("nomConcours") and evidence_found(evidence, text):
-                    items.append(make_record(row, article_url, evidence))
-
-    pdf_urls = list(dict.fromkeys(pdf_urls))[:MAX_DOCUMENTS]
-
-    if pdf_urls:
+    try:
         async with AsyncWebCrawler(
-            crawler_strategy=PDFCrawlerStrategy()
-        ) as pdf_crawler:
-            for pdf_url in pdf_urls:
-                data, text = await extract_from_url(pdf_crawler, pdf_url, is_pdf=True)
-                if not data:
-                    notes.append(f"PDF non extrait : {pdf_url}")
+            config=BrowserConfig(headless=True)
+        ) as html_crawler:
+            articles, pdf_urls = await discover_documents(html_crawler)
+            logger.info(
+                "%d article(s) et %d PDF découvert(s)",
+                len(articles),
+                len(pdf_urls),
+            )
+
+            for article_url in articles[:MAX_DOCUMENTS]:
+                config = CrawlerRunConfig(
+                    cache_mode=CacheMode.BYPASS,
+                    page_timeout=60000,
+                    check_robots_txt=True,
+                )
+
+                try:
+                    page = await html_crawler.arun(
+                        url=article_url,
+                        config=config,
+                    )
+                except Exception:
+                    logger.exception("Erreur réseau sur l’article %s", article_url)
+                    notes.append(f"Article non récupéré : {article_url}")
                     continue
 
-                source_urls.append(pdf_url)
-                for row in data.get("sessions", []):
+                if not page or not page.success:
+                    notes.append(f"Article non récupéré : {article_url}")
+                    logger.warning("Article indisponible : %s", article_url)
+                    continue
+
+                source_urls.append(article_url)
+                soup = BeautifulSoup(page.html or "", "html.parser")
+
+                for anchor in soup.select("a[href]"):
+                    target = urljoin(
+                        article_url,
+                        anchor.get("href", ""),
+                    ).split("#", 1)[0]
+                    if is_minesup(target) and is_pdf(target):
+                        pdf_urls.append(target)
+
+                data, text = await extract_from_url(
+                    html_crawler,
+                    article_url,
+                )
+                sessions = data.get("sessions", [])
+                if not isinstance(sessions, list):
+                    logger.warning(
+                        "Format sessions invalide pour %s",
+                        article_url,
+                    )
+                    continue
+
+                for row in sessions:
+                    if not isinstance(row, dict):
+                        continue
                     evidence = (row.get("preuve") or "").strip()
                     if row.get("nomConcours") and evidence_found(evidence, text):
-                        items.append(make_record(row, pdf_url, evidence))
+                        items.append(make_record(row, article_url, evidence))
+                    elif row.get("nomConcours"):
+                        logger.warning(
+                            "Session ignorée : preuve non retrouvée dans %s",
+                            article_url,
+                        )
+
+        pdf_urls = list(dict.fromkeys(pdf_urls))[:MAX_DOCUMENTS]
+
+        if pdf_urls:
+            async with AsyncWebCrawler(
+                crawler_strategy=PDFCrawlerStrategy()
+            ) as pdf_crawler:
+                for pdf_url in pdf_urls:
+                    data, text = await extract_from_url(
+                        pdf_crawler,
+                        pdf_url,
+                        is_pdf=True,
+                    )
+                    sessions = data.get("sessions", [])
+
+                    if not isinstance(sessions, list) or not sessions:
+                        notes.append(f"PDF non extrait : {pdf_url}")
+                        continue
+
+                    source_urls.append(pdf_url)
+                    for row in sessions:
+                        if not isinstance(row, dict):
+                            continue
+                        evidence = (row.get("preuve") or "").strip()
+                        if row.get("nomConcours") and evidence_found(evidence, text):
+                            items.append(make_record(row, pdf_url, evidence))
+                        elif row.get("nomConcours"):
+                            logger.warning(
+                                "Session ignorée : preuve non retrouvée dans %s",
+                                pdf_url,
+                            )
+
+    except Exception:
+        logger.exception("Erreur générale pendant la collecte")
 
     unique = {}
     for item in items:
@@ -315,23 +458,66 @@ async def collect():
     return list(unique.values()), source_urls, notes
 
 
-if __name__ == "__main__":
-    items, sources, notes = asyncio.run(collect())
+def session_key(item):
+    name = normalize_text(item.get("nomConcours"))
+    ees = normalize_text(item.get("eesNameSource"))
+    programme = normalize_text(item.get("programmeNameSource"))
 
-    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "table": "sessionAdmission",
-        "status": "pending_admin_review",
-        "collectedAt": datetime.now(timezone.utc).isoformat(),
-        "sourceUrls": sorted(set(sources or [ARCHIVE_URL])),
-        "count": len(items),
-        "items": items,
-        "notes": notes + [
-            "Les IDs, etat et relations Prisma restent à résoudre après validation admin."
-        ],
-    }
-    OUTPUT.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
+    year = next(
+        (
+            value[:4]
+            for field in (
+                "dateOuverture",
+                "limiteDepot",
+                "dateExamEcrit",
+                "dateExamOral",
+            )
+            if (value := item.get(field))
+        ),
+        "",
     )
-    print(f"Fichier créé : {OUTPUT.resolve()}")
+
+    if not name or not ees:
+        return None
+
+    return make_document_id(
+        "session",
+        ees,
+        name,
+        programme,
+        year or normalize_url(item.get("sourceUrl")),
+    )
+
+
+async def main():
+    items, sources, notes = await collect()
+
+    if notes:
+        for note in notes:
+            logger.warning("%s", note)
+
+    try:
+        store_records(COLLECTION, items, session_key)
+    except Exception:
+        logger.exception(
+            "Échec de l’enregistrement dans MongoDB. "
+            "Vérifie MONGODB_URI, la connexion réseau et l’accès à la base."
+        )
+        return
+
+    logger.info(
+        "Scraping terminé : %d session(s), %d source(s), "
+        "%d avertissement(s)",
+        len(items),
+        len(set(sources or [ARCHIVE_URL])),
+        len(notes),
+    )
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.warning("Scraping interrompu par l’utilisateur")
+    except Exception:
+        logger.exception("Erreur inattendue pendant l’exécution")

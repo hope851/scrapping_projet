@@ -1,0 +1,13 @@
+﻿# Secrets et variables d'environnement
+.env
+
+# Environnement virtuel Python
+venv/
+.venv/
+
+# Fichiers cache de Python
+__pycache__/
+*.py[cod]
+
+output/
+tmp/

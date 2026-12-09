@@ -1,37 +1,29 @@
 import asyncio
-import json
+import logging
 import re
-from datetime import datetime, timezone
-from pathlib import Path
 
 from bs4 import BeautifulSoup
-from crawl4ai import AsyncWebCrawler, BrowserConfig, CacheMode, CrawlerRunConfig
+from crawl4ai import (
+    AsyncWebCrawler,
+    BrowserConfig,
+    CacheMode,
+    CrawlerRunConfig,
+)
+from mongo_store import make_document_id, store_records
+from record_utils import normalize_text
+
 
 URL = "https://www.minesup.gov.cm/index.php/missions-du-minesup/"
 SITE_MINESUP = "https://www.minesup.gov.cm/"
-OUTPUT = Path("json_exports/tutelles.json")
+COLLECTION = "tutelles"
 
 
-def write_json(items, evidence):
-    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "table": "tutelleInstitutionelle",
-        "status": "pending_admin_review",
-        "collectedAt": datetime.now(timezone.utc).isoformat(),
-        "sourceUrls": [URL],
-        "count": len(items),
-        "items": items,
-        "sourceEvidence": evidence,
-        "notes": [
-            "Le fichier décrit MINESUP, pas la tutelle individuelle de chaque établissement.",
-            "Les IDs Prisma et paysId restent nuls.",
-        ],
-    }
-    OUTPUT.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    print(f"Fichier créé : {OUTPUT.resolve()}")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger(__name__)
 
 
 async def collect():
@@ -40,11 +32,27 @@ async def collect():
         page_timeout=60000,
         check_robots_txt=True,
     )
-    async with AsyncWebCrawler(config=BrowserConfig(headless=True)) as crawler:
-        result = await crawler.arun(url=URL, config=config)
 
-    if not result.success:
-        raise RuntimeError(f"Échec du crawl de {URL}: {result.error_message}")
+    try:
+        async with AsyncWebCrawler(
+            config=BrowserConfig(headless=True)
+        ) as crawler:
+            logger.info("Chargement de la page MINESUP : %s", URL)
+            result = await crawler.arun(url=URL, config=config)
+    except Exception:
+        logger.exception(
+            "Erreur réseau ou navigateur pendant le chargement de %s. "
+            "Vérifie la connexion Internet.",
+            URL,
+        )
+        return [], []
+
+    if not result or not result.success:
+        error_message = (
+            result.error_message if result else "Aucun résultat reçu"
+        )
+        logger.error("Échec du crawl de %s : %s", URL, error_message)
+        return [], []
 
     soup = BeautifulSoup(result.html or "", "html.parser")
     paragraphs = [
@@ -55,9 +63,11 @@ async def collect():
     evidence = [
         text[:350]
         for text in paragraphs
-        if "tutelle" in text.casefold()
-        or "accréditation" in text.casefold()
-        or "accreditation" in text.casefold()
+        if (
+            "tutelle" in text.casefold()
+            or "accréditation" in text.casefold()
+            or "accreditation" in text.casefold()
+        )
     ][:5]
 
     item = {
@@ -70,29 +80,52 @@ async def collect():
         "paysId": None,
         "paysSource": "Cameroun",
         "sourceUrl": URL,
+        "sourceEvidence": evidence,
     }
+
+    logger.info(
+        "Page extraite ; %d élément(s) de preuve trouvé(s)",
+        len(evidence),
+    )
     return [item], evidence
 
 
-if __name__ == "__main__":
-    records, evidence = asyncio.run(collect())
+async def main():
+    records, evidence = await collect()
 
-    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "table": "tutelleInstitutionelle",
-        "status": "pending_admin_review",
-        "collectedAt": datetime.now(timezone.utc).isoformat(),
-        "sourceUrls": [URL],
-        "count": len(records),
-        "items": records,
-        "sourceEvidence": evidence,
-        "notes": [
-            "Le fichier décrit MINESUP, pas la tutelle individuelle de chaque établissement.",
-            "Les IDs Prisma et paysId restent nuls.",
-        ],
-    }
-    OUTPUT.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
+    if not records:
+        logger.warning(
+            "Aucune donnée collectée ; l’enregistrement MongoDB est ignoré."
+        )
+        return
+
+    key_function = lambda item: make_document_id(
+        "tutelle",
+        normalize_text(item.get("nomTutelle")),
+        normalize_text(item.get("nomTutelleTech")),
     )
-    print(f"Fichier créé : {OUTPUT.resolve()}")
+
+    try:
+        store_records(COLLECTION, records, key_function)
+    except Exception:
+        logger.exception(
+            "Échec de l’enregistrement dans MongoDB. "
+            "Vérifie MONGODB_URI, la connexion réseau et l’accès à la base."
+        )
+        return
+
+    logger.info(
+        "Traitement terminé : %d tutelle(s) enregistrée(s), "
+        "%d élément(s) de preuve.",
+        len(records),
+        len(evidence),
+    )
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.warning("Traitement interrompu par l’utilisateur")
+    except Exception:
+        logger.exception("Erreur inattendue pendant l’exécution")

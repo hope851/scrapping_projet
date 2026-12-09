@@ -1,120 +1,281 @@
 import asyncio
 import json
+import logging
 import re
 from urllib.parse import urljoin
+
 from bs4 import BeautifulSoup
-from crawl4ai import AsyncWebCrawler, CrawlerRunConfig, CacheMode, BrowserConfig
+from crawl4ai import (
+    AsyncWebCrawler,
+    BrowserConfig,
+    CacheMode,
+    CrawlerRunConfig,
+)
 from crawl4ai.extraction_strategy import JsonCssExtractionStrategy
+from mongo_store import make_document_id, store_records
+from record_utils import normalize_text, normalize_url
+
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger(__name__)
+
 
 def generate_slug(text: str) -> str:
     """Génère un slug propre et valide à partir d'un titre."""
     text = text.lower()
-    # Remplacement des accents
-    text = re.sub(r'[éèêëàâäôöûüç]', lambda m: {'é':'e','è':'e','ê':'e','ë':'e','à':'a','â':'a','ä':'a','ô':'o','ö':'o','û':'u','ü':'u','ç':'c'}[m.group(0)], text)
-    # Remplacement de tout ce qui n'est pas alphanumérique par un tiret
-    slug = re.sub(r'[^a-z0-9]+', '-', text).strip('-')
-    return slug
+    text = re.sub(
+        r"[éèêëàâäôöûüç]",
+        lambda match: {
+            "é": "e",
+            "è": "e",
+            "ê": "e",
+            "ë": "e",
+            "à": "a",
+            "â": "a",
+            "ä": "a",
+            "ô": "o",
+            "ö": "o",
+            "û": "u",
+            "ü": "u",
+            "ç": "c",
+        }[match.group(0)],
+        text,
+    )
+    return re.sub(r"[^a-z0-9]+", "-", text).strip("-")
+
 
 async def main():
-    # URL ciblée pour éviter les blocages de la racine
     start_url = "https://minesup.gov.cm"
     current_url = start_url
-    
     toutes_les_actualites = []
 
-    # Configuration du navigateur furtif (Visible pour contourner le pare-feu du MINESUP)
     browser_config = BrowserConfig(
-        headless=False,  
-        ignore_https_errors=True,  
-        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+        headless=False,
+        ignore_https_errors=True,
+        user_agent=(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/122.0.0.0 Safari/537.36"
+        ),
         extra_args=[
             "--disable-blink-features=AutomationControlled",
             "--disable-infobars",
-            "--no-sandbox"
-        ]
+            "--no-sandbox",
+        ],
     )
-    
-    # 🎯 CONFIGURATION DE L'EXTRACTION ALIGNÉE SUR PRISMA
+
     extraction_strategy = JsonCssExtractionStrategy(
         schema={
             "name": "Actualités MINESUP",
-            "baseSelector": "article, .post, .blog-item",  
+            "baseSelector": "article, .post, .blog-item",
             "fields": [
-                {"name": "title", "selector": "h2 a, .post-title a, h3 a, .entry-title a", "type": "text"},
-                {"name": "sourceUrl", "selector": "h2 a, .post-title a, h3 a, .entry-title a", "type": "attribute", "attribute": "href"},
-                {"name": "image", "selector": "img, .wp-post-image, .post-thumbnail img", "type": "attribute", "attribute": "src"},
-                {"name": "excerpt", "selector": ".entry-summary, .post-content, p", "type": "text"}
-            ]
+                {
+                    "name": "title",
+                    "selector": "h2 a, .post-title a, h3 a, .entry-title a",
+                    "type": "text",
+                },
+                {
+                    "name": "sourceUrl",
+                    "selector": "h2 a, .post-title a, h3 a, .entry-title a",
+                    "type": "attribute",
+                    "attribute": "href",
+                },
+                {
+                    "name": "image",
+                    "selector": "img, .wp-post-image, .post-thumbnail img",
+                    "type": "attribute",
+                    "attribute": "src",
+                },
+                {
+                    "name": "excerpt",
+                    "selector": ".entry-summary, .post-content, p",
+                    "type": "text",
+                },
+            ],
         }
     )
 
-    # Configuration de navigation corrigée (Évite le networkidle qui cause des plantages)
     config = CrawlerRunConfig(
         extraction_strategy=extraction_strategy,
-        cache_mode=CacheMode.BYPASS,  
-        wait_until="domcontentloaded",  # Recommandé pour les infrastructures réseau locales
-        page_timeout=30000,        
+        cache_mode=CacheMode.BYPASS,
+        wait_until="domcontentloaded",
+        page_timeout=30000,
     )
-    
-    MAX_PAGES = 1  # Modifiez cette valeur pour récupérer plus de pages
-    page_count = 0  
 
-    async with AsyncWebCrawler(config=browser_config) as crawler:
-        while current_url and page_count < MAX_PAGES:
-            page_count += 1
-            print(f"🕵️‍♂️ Scraping et extraction de la page {page_count} : {current_url}")
-            
-            result = await crawler.arun(url=current_url, config=config)
-            
-            if not result.success:
-                print(f"❌ Échec du crawl sur {current_url}")
-                break
+    max_pages = 1
+    page_count = 0
 
-            if result.extracted_content:
-                donnees_page = json.loads(result.extracted_content)
-                print(f"✅ {len(donnees_page)} articles détectés.")
-                
-                for item in donnees_page:
-                    titre = item.get("title")
-                    if not titre or titre.strip() == "":
-                        continue
-                    
-                    titre = titre.strip()
-                    
-                    # 🎯 ADAPTATION STRICTE AUX CHAMPS DE VOTRE MODÈLE NEWS PRISMA
-                    news_object = {
-                        "title": titre,
-                        "image": urljoin(current_url, item.get("image")) if item.get("image") else None,
-                        "excerpt": item.get("excerpt", "Pas de résumé disponible").strip()[:180] + "...",
-                        "content": item.get("excerpt", "").strip(),  # Contenu extrait initialement
-                        "category": "Diaporama",
-                        "slug": generate_slug(titre),
-                        "isUrgent": False,
-                        "sourceName": "MINESUP",
-                        "sourceUrl": urljoin(current_url, item.get("sourceUrl")) if item.get("sourceUrl") else current_url,
-                        "eesId": None,
-                        "tutelleId": None,
-                        "programmeId": None
-                    }
-                    toutes_les_actualites.append(news_object)
+    try:
+        async with AsyncWebCrawler(config=browser_config) as crawler:
+            while current_url and page_count < max_pages:
+                page_count += 1
+                logger.info(
+                    "Scraping de la page %d/%d : %s",
+                    page_count,
+                    max_pages,
+                    current_url,
+                )
 
-            # Recherche du bouton de pagination pour l'itération suivante
-            soup = BeautifulSoup(result.html, 'html.parser')
-            next_button = soup.select_one("li.next.right a, a.next, .nav-links .next, .pagination a.next")
-            
-            if next_button and next_button.get("href"):
-                current_url = urljoin(current_url, next_button.get("href"))
-            else:
-                current_url = None
+                try:
+                    result = await crawler.arun(
+                        url=current_url,
+                        config=config,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Erreur réseau ou navigateur sur %s. "
+                        "Vérifie la connexion Internet.",
+                        current_url,
+                    )
+                    break
 
-    # 💾 ENREGISTREMENT DU FICHIER JSON CONFORME PRISMA
-    nom_fichier = "actualites_minesup.json"
-    with open(nom_fichier, "w", encoding="utf-8") as f:
-        json.dump(toutes_les_actualites, f, ensure_ascii=False, indent=4)
-        
-    print(f"\n🚀 Scraping terminé ! {len(toutes_les_actualites)} objets News enregistrés dans '{nom_fichier}'.")
+                if not result or not result.success:
+                    erreur = (
+                        result.error_message
+                        if result
+                        else "Aucun résultat reçu"
+                    )
+                    logger.error(
+                        "Échec du crawl sur %s : %s",
+                        current_url,
+                        erreur,
+                    )
+                    break
+
+                if result.extracted_content:
+                    try:
+                        donnees_page = json.loads(result.extracted_content)
+                    except (json.JSONDecodeError, TypeError):
+                        logger.exception(
+                            "Les données extraites ne sont pas un JSON valide "
+                            "pour %s",
+                            current_url,
+                        )
+                        donnees_page = []
+
+                    if not isinstance(donnees_page, list):
+                        logger.error(
+                            "Format inattendu des données extraites sur %s "
+                            "(une liste était attendue)",
+                            current_url,
+                        )
+                        donnees_page = []
+
+                    logger.info("%d article(s) détecté(s)", len(donnees_page))
+
+                    for item in donnees_page:
+                        if not isinstance(item, dict):
+                            logger.warning(
+                                "Élément ignoré : un objet était attendu"
+                            )
+                            continue
+
+                        titre = item.get("title")
+                        if not isinstance(titre, str) or not titre.strip():
+                            logger.warning(
+                                "Article ignoré : titre absent ou vide"
+                            )
+                            continue
+
+                        titre = titre.strip()
+                        resume = item.get("excerpt")
+                        resume = (
+                            resume.strip()
+                            if isinstance(resume, str)
+                            else ""
+                        )
+                        image = item.get("image")
+                        source_url = item.get("sourceUrl")
+
+                        news_object = {
+                            "title": titre,
+                            "image": (
+                                urljoin(current_url, image)
+                                if isinstance(image, str) and image.strip()
+                                else None
+                            ),
+                            "excerpt": (
+                                resume[:180] + "..."
+                                if len(resume) > 180
+                                else resume or "Pas de résumé disponible"
+                            ),
+                            "content": resume,
+                            "category": "Diaporama",
+                            "slug": generate_slug(titre),
+                            "isUrgent": False,
+                            "sourceName": "MINESUP",
+                            "sourceUrl": (
+                                urljoin(current_url, source_url)
+                                if isinstance(source_url, str)
+                                and source_url.strip()
+                                else current_url
+                            ),
+                            "eesId": None,
+                            "tutelleId": None,
+                            "programmeId": None,
+                        }
+                        toutes_les_actualites.append(news_object)
+
+                soup = BeautifulSoup(result.html or "", "html.parser")
+                next_button = soup.select_one(
+                    "li.next.right a, a.next, .nav-links .next, "
+                    ".pagination a.next"
+                )
+
+                if next_button and next_button.get("href"):
+                    current_url = urljoin(
+                        current_url,
+                        next_button.get("href"),
+                    )
+                else:
+                    current_url = None
+
+    except Exception:
+        logger.exception("Erreur inattendue pendant le scraping MINESUP")
+
+    def article_key(article):
+        source_url = normalize_url(article.get("sourceUrl"))
+        if source_url:
+            return make_document_id("article", source_url)
+
+        title = normalize_text(article.get("title"))
+        if not title:
+            return None
+
+        return make_document_id(
+            "article",
+            title,
+            normalize_text(article.get("category")),
+            normalize_text(article.get("sourceName")),
+        )
+
+    try:
+        store_records(
+            "actualites_minesup",
+            toutes_les_actualites,
+            article_key,
+        )
+    except Exception:
+        logger.exception(
+            "Échec de l’enregistrement dans MongoDB. "
+            "Vérifie MONGODB_URI, la connexion réseau et l’accès à la base."
+        )
+        return
+
+    logger.info(
+        "%d actualité(s) MINESUP traitée(s) dans MongoDB",
+        len(toutes_les_actualites),
+    )
+
 
 if __name__ == "__main__":
-    asyncio.run(main())
-
-# "https://uy1.uninet.cm/evenements-et-actualites/"
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.warning("Scraping interrompu par l’utilisateur")
+    except Exception:
+        logger.exception("Erreur inattendue pendant l’exécution")
