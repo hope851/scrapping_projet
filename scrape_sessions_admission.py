@@ -347,6 +347,11 @@ def call_gemini(messages, response_format=None):
 
                 response = completion(**kwargs)
                 content = response.choices[0].message.content
+                response_text = content
+                logger.info(
+                    "REPONSE BRUTE GEMINI : %s",
+                    str(response_text or "")[:4000],
+                )
                 if not content:
                     raise ValueError("Gemini a retourné une réponse vide.")
                 if model_name != provider:
