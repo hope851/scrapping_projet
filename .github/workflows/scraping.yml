@@ -50,9 +50,7 @@ jobs:
           fi
 
       - name: Installer les dépendances Python
-        run: |
-          python -m pip install -r requirements-scraper.txt
-          python -m pip install pypdf
+        run: python -m pip install -r requirements-scraper.txt
 
       - name: Installer l'OCR des PDF scannés
         run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-fra

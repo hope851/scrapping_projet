@@ -27,9 +27,12 @@ from crawl4ai.processors.pdf import (
     PDFCrawlerStrategy,
     PDFContentScrapingStrategy,
 )
+from dotenv import load_dotenv
 from mongo_store import make_document_id, store_records
 from record_utils import normalize_text, normalize_url
 from pydantic import BaseModel, ValidationError
+
+load_dotenv()
 
 
 logging.basicConfig(
