@@ -186,9 +186,27 @@ def normalize_llm_response(raw):
         logger.warning("La réponse d’extraction ne contient pas de JSON valide")
         return {}
 
-    if isinstance(parsed, dict) and parsed.get("error"):
-        logger.error("Erreur renvoyée par le fournisseur LLM : %s", parsed)
-        return {}
+    if isinstance(parsed, dict):
+        error_value = parsed.get("error")
+        status_value = str(parsed.get("status") or "").strip().lower()
+        error_message = parsed.get("message") or parsed.get("detail")
+        has_error_field = isinstance(error_value, (dict, str, bool))
+        has_error_status = status_value in {
+            "error",
+            "failed",
+            "unauthorized",
+            "forbidden",
+            "rate_limit",
+        }
+        if (
+            (has_error_field and error_value not in (False, None, "", 0))
+            or has_error_status
+        ):
+            logger.error(
+                "Erreur renvoyée par le fournisseur LLM : %s",
+                error_message or parsed,
+            )
+            return {}
 
     if isinstance(parsed, list):
         parsed = {"sessions": parsed}
