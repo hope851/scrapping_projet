@@ -82,7 +82,7 @@ class SessionAdmission(BaseModel):
     adressExam: str | None = None
     concoursBio: str | None = None
     lienArrete: str | None = None
-    preuve: str
+    preuve: str = ""
 
 
 class SessionsAdmission(BaseModel):
@@ -162,24 +162,39 @@ def get_markdown(result):
 
 def parse_extraction(result):
     raw = result.extracted_content or "{}"
+    if not isinstance(raw, str):
+        raw = str(raw)
 
+    raw = raw.strip()
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.I)
+        raw = re.sub(r"\s*```$", "", raw)
+
+    parsed = None
     try:
         parsed = json.loads(raw)
     except (json.JSONDecodeError, TypeError):
-        match = re.search(r"\{.*\}", raw, flags=re.DOTALL)
-        if not match:
-            logger.warning("La réponse d’extraction ne contient pas de JSON valide")
-            return {}
+        match = re.search(r"(\{.*\}|\[.*\])", raw, flags=re.DOTALL)
+        if match:
+            try:
+                parsed = json.loads(match.group(1))
+            except json.JSONDecodeError:
+                parsed = None
 
-        try:
-            parsed = json.loads(match.group(0))
-        except json.JSONDecodeError:
-            logger.warning("Le JSON extrait est mal formé")
-            return {}
-
-    if not isinstance(parsed, dict):
-        logger.warning("Format d’extraction inattendu : un objet JSON était attendu")
+    if parsed is None:
+        logger.warning("La réponse d’extraction ne contient pas de JSON valide")
         return {}
+
+    if isinstance(parsed, list):
+        parsed = {"sessions": parsed}
+    elif isinstance(parsed, dict) and "sessions" not in parsed:
+        if any(
+            key in parsed
+            for key in ("nomEes", "nomConcours", "programmeNom")
+        ):
+            parsed = {"sessions": [parsed]}
+        elif isinstance(parsed.get("data"), list):
+            parsed = {"sessions": parsed["data"]}
 
     try:
         return SessionsAdmission.model_validate(parsed).model_dump()
@@ -666,12 +681,12 @@ def session_key(item):
         "",
     )
 
-    if not name or not ees:
+    if not name:
         return None
 
     return make_document_id(
         "session",
-        ees,
+        ees or "ees-a-identifier",
         name,
         programme,
         year or normalize_url(item.get("sourceUrl")),
