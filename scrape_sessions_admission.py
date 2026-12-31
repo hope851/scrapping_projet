@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import ast
+import time
 from datetime import date
 from io import BytesIO
 from urllib.parse import urljoin, urlsplit
@@ -307,24 +308,55 @@ def make_strategy():
 
 def call_gemini(messages, response_format=None):
     provider, api_key = get_llm_configuration()
-    try:
-        kwargs = {
-            "model": provider,
-            "api_key": api_key,
-            "messages": messages,
-            "temperature": 0,
-        }
-        if response_format:
-            kwargs["response_format"] = response_format
+    max_attempts = positive_env_int("GEMINI_MAX_ATTEMPTS", 3)
+    base_delay = positive_env_int("GEMINI_RETRY_BASE_SECONDS", 2)
 
-        response = completion(**kwargs)
-        content = response.choices[0].message.content
-        if not content:
-            raise ValueError("Gemini a retourné une réponse vide.")
-        return content
-    except Exception:
-        logger.exception("Erreur lors de l'appel à Gemini")
-        raise
+    for attempt in range(1, max_attempts + 1):
+        try:
+            kwargs = {
+                "model": provider,
+                "api_key": api_key,
+                "messages": messages,
+                "temperature": 0,
+            }
+            if response_format:
+                kwargs["response_format"] = response_format
+
+            response = completion(**kwargs)
+            content = response.choices[0].message.content
+            if not content:
+                raise ValueError("Gemini a retourné une réponse vide.")
+            return content
+        except Exception as exc:
+            status = getattr(exc, "status_code", None)
+            text = str(exc).lower()
+            transient = (
+                status == 429
+                or isinstance(status, int) and 500 <= status <= 599
+                or "429" in text
+                or "too many requests" in text
+                or "temporar" in text
+                or "rate limit" in text
+                or "server error" in text
+            )
+
+            if not transient or attempt == max_attempts:
+                logger.exception(
+                    "Erreur Gemini permanente ou nombre maximal de tentatives atteint "
+                    "(tentative %d/%d)",
+                    attempt,
+                    max_attempts,
+                )
+                raise
+
+            delay = base_delay * (2 ** (attempt - 1))
+            logger.warning(
+                "Erreur Gemini temporaire (tentative %d/%d) : nouvelle tentative dans %ds",
+                attempt,
+                max_attempts,
+                delay,
+            )
+            time.sleep(delay)
 
 
 def ocr_pdf_url(url, max_pages=20):
@@ -484,34 +516,72 @@ async def discover_documents(html_crawler):
 
 
 async def extract_from_url(crawler, url, is_pdf=False):
-    try:
-        strategy = make_strategy()
-        args = {
-            "cache_mode": CacheMode.BYPASS,
-            "page_timeout": 60000,
-            "check_robots_txt": True,
-            "extraction_strategy": strategy,
-        }
-        if is_pdf:
-            args["scraping_strategy"] = PDFContentScrapingStrategy()
+    max_attempts = positive_env_int("GEMINI_MAX_ATTEMPTS", 3)
+    base_delay = positive_env_int("GEMINI_RETRY_BASE_SECONDS", 2)
 
-        result = await crawler.arun(
-            url=url,
-            config=CrawlerRunConfig(**args),
-        )
-        if not result or not result.success:
-            logger.warning(
-                "Extraction échouée pour %s : %s",
-                url,
-                getattr(result, "error_message", "aucun résultat reçu"),
+    for attempt in range(1, max_attempts + 1):
+        try:
+            strategy = make_strategy()
+            args = {
+                "cache_mode": CacheMode.BYPASS,
+                "page_timeout": 60000,
+                "check_robots_txt": True,
+                "extraction_strategy": strategy,
+            }
+            if is_pdf:
+                args["scraping_strategy"] = PDFContentScrapingStrategy()
+
+            result = await crawler.arun(
+                url=url,
+                config=CrawlerRunConfig(**args),
             )
+            if not result or not result.success:
+                error_text = (
+                    getattr(result, "error_message", "")
+                    or "aucun résultat reçu"
+                )
+                transient = any(
+                    marker in error_text.lower()
+                    for marker in ("429", "rate limit", "temporar", "5xx", "server")
+                )
+                logger.warning(
+                    "Extraction échouée pour %s : %s",
+                    url,
+                    error_text,
+                )
+                if transient and attempt < max_attempts:
+                    delay = base_delay * (2 ** (attempt - 1))
+                    await asyncio.sleep(delay)
+                    continue
+                return {}, ""
+
+            return parse_extraction(result), get_markdown(result)
+
+        except Exception as exc:
+            text = str(exc).lower()
+            transient = (
+                "429" in text
+                or "rate limit" in text
+                or "temporar" in text
+                or "server error" in text
+                or "5xx" in text
+            )
+            if transient and attempt < max_attempts:
+                delay = base_delay * (2 ** (attempt - 1))
+                logger.warning(
+                    "Erreur Gemini temporaire sur %s : tentative %d/%d dans %ds",
+                    url,
+                    attempt,
+                    max_attempts,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+                continue
+
+            logger.exception("Erreur permanente ou définitive pendant l’extraction de %s", url)
             return {}, ""
 
-        return parse_extraction(result), get_markdown(result)
-
-    except Exception:
-        logger.exception("Erreur pendant l’extraction de %s", url)
-        return {}, ""
+    return {}, ""
 
 
 def iso_date(value):
@@ -667,23 +737,28 @@ async def collect():
                     )
                     continue
 
+                article_records = []
                 for row in sessions:
                     if not isinstance(row, dict):
                         continue
                     evidence = (row.get("preuve") or "").strip()
                     if row.get("nomConcours"):
                         if evidence_found(evidence, text):
-                            items.append(make_record(row, article_url, evidence))
+                            record = make_record(row, article_url, evidence)
+                            items.append(record)
+                            article_records.append(record)
                         elif norm(text):
                             fallback_evidence = re.sub(r"\s+", " ", text).strip()[:240]
-                            items.append(
-                                make_record(row, article_url, fallback_evidence)
-                            )
+                            record = make_record(row, article_url, fallback_evidence)
+                            items.append(record)
+                            article_records.append(record)
                         else:
                             logger.warning(
                                 "Session ignorée : aucun texte source disponible pour %s",
                                 article_url,
                             )
+                if article_records:
+                    store_incremental_records(article_records, article_url)
 
         pdf_urls = list(dict.fromkeys(pdf_urls))[:MAX_DOCUMENTS]
 
@@ -716,23 +791,28 @@ async def collect():
                         continue
 
                     source_urls.append(pdf_url)
+                    pdf_records = []
                     for row in sessions:
                         if not isinstance(row, dict):
                             continue
                         evidence = (row.get("preuve") or "").strip()
                         if row.get("nomConcours"):
                             if evidence_found(evidence, text):
-                                items.append(make_record(row, pdf_url, evidence))
+                                record = make_record(row, pdf_url, evidence)
+                                items.append(record)
+                                pdf_records.append(record)
                             elif norm(text):
                                 fallback_evidence = re.sub(r"\s+", " ", text).strip()[:240]
-                                items.append(
-                                    make_record(row, pdf_url, fallback_evidence)
-                                )
+                                record = make_record(row, pdf_url, fallback_evidence)
+                                items.append(record)
+                                pdf_records.append(record)
                             else:
                                 logger.warning(
                                     "Session ignorée : aucun texte OCR disponible pour %s",
                                     pdf_url,
                                 )
+                    if pdf_records:
+                        store_incremental_records(pdf_records, pdf_url)
 
     except Exception:
         logger.exception("Erreur générale pendant la collecte")
@@ -779,6 +859,31 @@ def session_key(item):
         programme,
         year or normalize_url(item.get("sourceUrl")),
     )
+
+
+def store_incremental_records(records, source_label):
+    unique = {}
+    for record in records:
+        key = session_key(record)
+        if key:
+            unique[key] = record
+
+    if not unique:
+        return
+
+    try:
+        store_records(COLLECTION, list(unique.values()), session_key)
+        logger.info(
+            "Enregistrement incrémental réussi : %d session(s) depuis %s",
+            len(unique),
+            source_label,
+        )
+    except Exception:
+        logger.exception(
+            "Enregistrement incrémental impossible pour %s ; "
+            "les données restent disponibles pour la fusion finale",
+            source_label,
+        )
 
 
 async def main():
