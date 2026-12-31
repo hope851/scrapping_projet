@@ -128,19 +128,39 @@ SCHEMA = {
 
 INSTRUCTION = """
 Extrais les concours et admissions explicitement décrits dans cette page ou
-ce PDF du MINESUP. N'invente aucune date ou condition. Renvoie les dates au
-format YYYY-MM-DD uniquement si le document contient une date complète avec
-l'année ; sinon renvoie null. Donne le nom de l'établissement, le concours,
-le programme s'il est nommé, les dates, le diplôme requis, l'adresse d'examen,
-une brève description et une courte preuve textuelle.
-Lorsque l'annonce contient un lien vers un arrêté, une décision ou un avis
-au format PDF, renseigne lienArrete avec son URL absolue.
+ce PDF du MINESUP. N'invente aucune date, aucun établissement et aucune
+condition.
 
-Le champ nomConcours est obligatoire. Recherche toujours un nom explicite dans
-le titre de l'annonce, son contenu, l'arrêté ou le PDF. Accepte les variantes
-titre_concours, titreConcours ou titre comme nom du concours, mais renvoie
-toujours la clé nomConcours dans le JSON final. Si aucun nom précis n'est
-visible, renvoie une liste sessions vide au lieu d'inventer un nom.
+Pour chaque session :
+- nomEes : nom de l'établissement organisateur.
+- nomConcours : intitulé explicite du concours ou de l'admission.
+- programmeNom : nom de la filière ou du programme, s'il est indiqué.
+- dateOuverture : date d'ouverture des candidatures.
+- limiteDepot : date limite de dépôt.
+- dateExamEcrit : date de l'épreuve écrite.
+- dateExamOral : date de l'épreuve orale.
+- diplomeRequis : diplôme exigé.
+- adressExam : lieu de l'examen.
+- concoursBio : brève description.
+- lienArrete : URL absolue de l'arrêté, de la décision ou de l'avis PDF.
+- preuve : courte citation provenant explicitement de la source.
+
+Renvoie les dates au format YYYY-MM-DD uniquement si le document contient une
+date complète avec l'année ; sinon renvoie null.
+
+IMPORTANT :
+1. Le nom de l'établissement ne doit pas être utilisé seul comme nomConcours.
+2. Le nom d'une filière ne doit pas être utilisé comme nomConcours, sauf si le
+   document le présente explicitement comme intitulé du concours.
+3. Cherche le nom du concours dans le titre, les sous-titres, le contenu de
+   l'annonce et les documents PDF liés.
+4. Si le nom apparaît sous titre_concours, titreConcours ou titre, utilise cette
+   valeur pour nomConcours.
+5. Si aucun intitulé précis n'est présent, ne crée pas de session.
+6. Si la page ne contient aucune annonce de concours ou d'admission, retourne
+   {"sessions": []}.
+
+Retourne uniquement un JSON valide correspondant au schéma.
 """
 
 
