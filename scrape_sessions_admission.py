@@ -238,6 +238,12 @@ def get_llm_configuration():
     openai_key = os.getenv("LLM_API_TOKEN") or os.getenv("OPENAI_API_KEY")
 
     if gemini_key:
+        if gemini_key.startswith("AQ."):
+            logger.warning(
+                "Clé Google détectée comme clé Vertex/Google Cloud (AQ.). "
+                "Une clé AI Studio commençant par AIzaSy est recommandée."
+            )
+            return "vertex_ai/gemini-2.5-flash", gemini_key
         if provider.startswith("gemini/"):
             return provider, gemini_key
         logger.info("Utilisation de Gemini avec le modèle gemini/gemini-2.5-flash")
@@ -329,6 +335,10 @@ def extract_sessions_from_text(source_text, source_url):
     )
 
     try:
+        logger.info(
+            "Extraction OCR avec le fournisseur %s",
+            provider,
+        )
         response = completion(
             model=provider,
             api_key=token,
