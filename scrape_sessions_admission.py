@@ -268,13 +268,13 @@ def get_llm_configuration():
         break
 
     if gemini_key:
-        if gemini_key.startswith("AQ."):
-            logger.warning(
-                "Clé Google détectée comme clé Vertex/Google Cloud (AQ.). "
-                "Une clé AI Studio commençant par AIzaSy est recommandée."
-            )
-            return "vertex_ai/gemini-2.5-flash", gemini_key
         if provider.startswith("gemini/"):
+            return provider, gemini_key
+        if provider.startswith("vertex_ai/"):
+            logger.info(
+                "Utilisation explicite de Vertex AI avec le modèle %s",
+                provider,
+            )
             return provider, gemini_key
         logger.info("Utilisation de Gemini avec le modèle gemini/gemini-2.5-flash")
         return "gemini/gemini-2.5-flash", gemini_key
