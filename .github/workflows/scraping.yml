@@ -57,6 +57,9 @@ jobs:
         run: |
           python -c "import os; assert os.getenv('GEMINI_API_KEY'), 'GEMINI_API_KEY manquante'; print('Clé Gemini détectée')"
 
+      - name: Tester Gemini
+        run: python test_gemini.py
+
       - name: Installer l'OCR des PDF scannés
         run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-fra
 
