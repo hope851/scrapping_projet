@@ -19,7 +19,6 @@ response = litellm.completion(
             "content": "Reponds uniquement par OK.",
         }
     ],
-    temperature=0,
 )
 
 print("Réponse Gemini :")

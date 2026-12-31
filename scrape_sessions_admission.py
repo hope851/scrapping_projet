@@ -317,7 +317,6 @@ def make_strategy(provider_override=None):
         input_format="markdown",
         apply_chunking=True,
         chunk_token_threshold=6000,
-        extra_args={"temperature": 0},
     )
 
 
@@ -342,7 +341,6 @@ def call_gemini(messages, response_format=None):
                     "model": model_name,
                     "api_key": api_key,
                     "messages": messages,
-                    "temperature": 0,
                 }
                 if response_format:
                     kwargs["response_format"] = response_format
