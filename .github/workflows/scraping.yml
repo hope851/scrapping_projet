@@ -1,8 +1,8 @@
-name: Scraping vers MongoDB
+name: Scraping des concours MINESUP
 
 on:
   schedule:
-    - cron: "0 1 * * *"
+    - cron: "0 6 * * *"
   workflow_dispatch:
 
 permissions:
@@ -47,8 +47,15 @@ jobs:
             exit 1
           fi
 
+      - name: Mettre à jour pip
+        run: python -m pip install --upgrade pip
+
       - name: Installer les dépendances Python
         run: python -m pip install -r requirements-scraper.txt
+
+      - name: Vérifier la configuration Gemini
+        run: |
+          python -c "import os; assert os.getenv('GEMINI_API_KEY'), 'GEMINI_API_KEY manquante'; print('Clé Gemini détectée')"
 
       - name: Installer l'OCR des PDF scannés
         run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-fra
