@@ -252,55 +252,24 @@ def evidence_found(evidence, source_text):
 
 
 def get_llm_configuration():
-    provider = os.getenv("LLM_PROVIDER", "").strip()
     gemini_key = os.getenv("GEMINI_API_KEY")
-    openai_key = None
+    provider = os.getenv(
+        "LLM_PROVIDER",
+        "gemini/gemini-2.5-flash",
+    ).strip()
 
-    for variable_name in ("LLM_API_TOKEN", "OPENAI_API_KEY"):
-        candidate = os.getenv(variable_name)
-        if not candidate:
-            continue
-        if candidate.startswith(("AIza", "AQ.")):
-            logger.warning(
-                "Une clé Google a été trouvée dans %s ; elle sera ignorée "
-                "pour OpenAI.",
-                variable_name,
-            )
-            continue
-        openai_key = candidate
-        break
+    if not gemini_key:
+        raise RuntimeError(
+            "GEMINI_API_KEY est absente de l'environnement."
+        )
+    if not provider.startswith(("gemini/", "vertex_ai/")):
+        raise RuntimeError(
+            f"LLM_PROVIDER invalide pour Gemini : {provider!r}. "
+            "Utilise gemini/gemini-2.5-flash ou vertex_ai/gemini-2.5-flash."
+        )
 
-    if gemini_key:
-        if provider.startswith("gemini/"):
-            return provider, gemini_key
-        if provider.startswith("vertex_ai/"):
-            logger.info(
-                "Utilisation explicite de Vertex AI avec le modèle %s",
-                provider,
-            )
-            return provider, gemini_key
-        logger.info("Utilisation de Gemini avec le modèle gemini/gemini-2.5-flash")
-        return "gemini/gemini-2.5-flash", gemini_key
-
-    if provider:
-        if provider.startswith("gemini/"):
-            if openai_key:
-                return "openai/gpt-4o-mini", openai_key
-        elif provider.startswith("openai/"):
-            if openai_key:
-                return provider, openai_key
-            if gemini_key:
-                return "gemini/gemini-2.5-flash", gemini_key
-
-    if gemini_key:
-        return "gemini/gemini-2.5-flash", gemini_key
-    if openai_key:
-        return "openai/gpt-4o-mini", openai_key
-
-    raise RuntimeError(
-        "Définis GEMINI_API_KEY, OPENAI_API_KEY ou LLM_API_TOKEN "
-        "pour l’extraction."
-    )
+    logger.info("Utilisation du modèle %s", provider)
+    return provider, gemini_key
 
 
 def make_strategy():
@@ -316,6 +285,28 @@ def make_strategy():
         chunk_token_threshold=6000,
         extra_args={"temperature": 0},
     )
+
+
+def call_gemini(messages, response_format=None):
+    provider, api_key = get_llm_configuration()
+    try:
+        kwargs = {
+            "model": provider,
+            "api_key": api_key,
+            "messages": messages,
+            "temperature": 0,
+        }
+        if response_format:
+            kwargs["response_format"] = response_format
+
+        response = completion(**kwargs)
+        content = response.choices[0].message.content
+        if not content:
+            raise ValueError("Gemini a retourné une réponse vide.")
+        return content
+    except Exception:
+        logger.exception("Erreur lors de l'appel à Gemini")
+        raise
 
 
 def ocr_pdf_url(url, max_pages=20):
@@ -358,7 +349,7 @@ def extract_sessions_from_text(source_text, source_url):
     if not source_text:
         return {}
 
-    provider, token = get_llm_configuration()
+    provider, _ = get_llm_configuration()
     prompt = (
         INSTRUCTION
         + "\n\nVoici le texte OCR du document. "
@@ -372,17 +363,13 @@ def extract_sessions_from_text(source_text, source_url):
             "Extraction OCR avec le fournisseur %s",
             provider,
         )
-        response = completion(
-            model=provider,
-            api_key=token,
-            messages=[
+        raw = call_gemini(
+            [
                 {"role": "system", "content": json.dumps(SCHEMA)},
                 {"role": "user", "content": prompt},
             ],
-            temperature=0,
             response_format={"type": "json_object"},
         )
-        raw = response.choices[0].message.content
         return normalize_llm_response(raw)
     except Exception:
         logger.exception(

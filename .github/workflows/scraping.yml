@@ -22,8 +22,6 @@ jobs:
       CONCOURS_COLLECTION: ${{ vars.CONCOURS_COLLECTION || 'sessions_admission' }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'gemini/gemini-2.5-flash' }}
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      LLM_API_TOKEN: ${{ secrets.LLM_API_TOKEN }}
       CRAWL4AI_HEADLESS: "true"
 
     steps:
@@ -44,8 +42,8 @@ jobs:
             echo "::error::Ajoutez MONGODB_URI dans Settings > Secrets and variables > Actions."
             exit 1
           fi
-          if [[ -z "$GEMINI_API_KEY" && -z "$OPENAI_API_KEY" && -z "$LLM_API_TOKEN" ]]; then
-            echo "::error::Ajoutez GEMINI_API_KEY, OPENAI_API_KEY ou LLM_API_TOKEN pour l'extraction des concours."
+          if [[ -z "$GEMINI_API_KEY" ]]; then
+            echo "::error::Ajoutez GEMINI_API_KEY pour l'extraction des concours."
             exit 1
           fi
 
