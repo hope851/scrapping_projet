@@ -232,14 +232,36 @@ def evidence_found(evidence, source_text):
     return matched / len(evidence_words) >= 0.70
 
 
-def make_strategy():
-    provider = os.getenv("LLM_PROVIDER", "openai/gpt-4o-mini")
-    token = os.getenv("LLM_API_TOKEN") or os.getenv("OPENAI_API_KEY")
+def get_llm_configuration():
+    provider = os.getenv("LLM_PROVIDER", "").strip()
+    gemini_key = os.getenv("GEMINI_API_KEY")
+    openai_key = os.getenv("LLM_API_TOKEN") or os.getenv("OPENAI_API_KEY")
 
-    if provider.startswith("openai/") and not token:
-        raise RuntimeError(
-            "Définis OPENAI_API_KEY ou LLM_API_TOKEN pour l’extraction."
-        )
+    if provider:
+        if provider.startswith("gemini/"):
+            if gemini_key:
+                return provider, gemini_key
+            if openai_key:
+                return "openai/gpt-4o-mini", openai_key
+        elif provider.startswith("openai/"):
+            if openai_key:
+                return provider, openai_key
+            if gemini_key:
+                return "gemini/gemini-2.5-flash", gemini_key
+
+    if gemini_key:
+        return "gemini/gemini-2.5-flash", gemini_key
+    if openai_key:
+        return "openai/gpt-4o-mini", openai_key
+
+    raise RuntimeError(
+        "Définis GEMINI_API_KEY, OPENAI_API_KEY ou LLM_API_TOKEN "
+        "pour l’extraction."
+    )
+
+
+def make_strategy():
+    provider, token = get_llm_configuration()
 
     return LLMExtractionStrategy(
         llm_config=LLMConfig(provider=provider, api_token=token),
@@ -293,14 +315,7 @@ def extract_sessions_from_text(source_text, source_url):
     if not source_text:
         return {}
 
-    provider = os.getenv("LLM_PROVIDER", "openai/gpt-4o-mini")
-    token = os.getenv("LLM_API_TOKEN") or os.getenv("OPENAI_API_KEY")
-    if not token:
-        raise RuntimeError(
-            "Définis OPENAI_API_KEY ou LLM_API_TOKEN pour l’extraction."
-        )
-
-    model = provider.split("/", 1)[1] if "/" in provider else provider
+    provider, token = get_llm_configuration()
     prompt = (
         INSTRUCTION
         + "\n\nVoici le texte OCR du document. "
@@ -311,7 +326,7 @@ def extract_sessions_from_text(source_text, source_url):
 
     try:
         response = completion(
-            model=model,
+            model=provider,
             api_key=token,
             messages=[
                 {"role": "system", "content": json.dumps(SCHEMA)},

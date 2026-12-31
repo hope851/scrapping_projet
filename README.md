@@ -31,6 +31,12 @@ avant de relancer l’extraction structurée. Sur GitHub Actions, Tesseract est
 installé automatiquement avec les langues françaises. `MAX_PDF_OCR_PAGES`
 limite par défaut à 20 pages le traitement OCR de chaque PDF.
 
+Le modèle d'extraction peut être configuré avec `LLM_PROVIDER`. Gemini est le
+fournisseur par défaut sur GitHub Actions (`gemini/gemini-2.5-flash`) lorsque
+`GEMINI_API_KEY` est défini. Ajoute ce secret dans GitHub Actions. Si Gemini
+n'est pas disponible, le script utilise OpenAI avec `OPENAI_API_KEY` ou
+`LLM_API_TOKEN`.
+
 ## Configuration sous Windows PowerShell
 
 Installe les dépendances dans l’environnement Python du projet :
