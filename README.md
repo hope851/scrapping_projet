@@ -33,9 +33,8 @@ limite par défaut à 20 pages le traitement OCR de chaque PDF.
 
 Le modèle d'extraction peut être configuré avec `LLM_PROVIDER`. Gemini est le
 fournisseur par défaut sur GitHub Actions (`gemini/gemini-2.5-flash`) lorsque
-`GEMINI_API_KEY` est défini. Ajoute ce secret dans GitHub Actions. Si Gemini
-n'est pas disponible, le script utilise OpenAI avec `OPENAI_API_KEY` ou
-`LLM_API_TOKEN`.
+`GEMINI_API_KEY` est défini. Ajoute ce secret dans GitHub Actions. Aucun
+appel OpenAI n'est utilisé par `scrape_sessions_admission.py`.
 
 ## Configuration sous Windows PowerShell
 
@@ -106,9 +105,7 @@ puis exécute les cinq scripts l’un après l’autre.
 Avant le premier lancement, dans **Settings > Secrets and variables > Actions** :
 
 - crée le secret `MONGODB_URI` avec l’URI MongoDB ;
-- crée le secret `OPENAI_API_KEY` ou `LLM_API_TOKEN` pour l’extraction des
-  concours. Le script utilise le fournisseur LLM configuré dans
-  `LLM_PROVIDER` (OpenAI par défaut) ; son utilisation peut être payante ;
+- crée le secret `GEMINI_API_KEY` pour l’extraction des concours ;
 - facultativement, crée la variable `MONGODB_DATABASE`. Sans elle, les scripts
   utilisent `balepahope_db_user`.
 
