@@ -135,6 +135,12 @@ le programme s'il est nommé, les dates, le diplôme requis, l'adresse d'examen,
 une brève description et une courte preuve textuelle.
 Lorsque l'annonce contient un lien vers un arrêté, une décision ou un avis
 au format PDF, renseigne lienArrete avec son URL absolue.
+
+Le champ nomConcours est obligatoire. Recherche toujours un nom explicite dans
+le titre de l'annonce, son contenu, l'arrêté ou le PDF. Accepte les variantes
+titre_concours, titreConcours ou titre comme nom du concours, mais renvoie
+toujours la clé nomConcours dans le JSON final. Si aucun nom précis n'est
+visible, renvoie une liste sessions vide au lieu d'inventer un nom.
 """
 
 
@@ -229,10 +235,17 @@ def normalize_llm_response(raw):
     for session in sessions:
         if not isinstance(session, dict):
             continue
-        nom = session.get("nomConcours")
+        session = dict(session)
+        nom = (
+            session.get("nomConcours")
+            or session.get("titre_concours")
+            or session.get("titreConcours")
+            or session.get("titre")
+        )
         if not isinstance(nom, str) or not nom.strip():
             logger.warning("Session ignorée : nomConcours absent")
             continue
+        session["nomConcours"] = nom.strip()
         valid_sessions.append(session)
 
     if not valid_sessions:
@@ -291,8 +304,10 @@ def get_llm_configuration():
     return provider, gemini_key
 
 
-def make_strategy():
+def make_strategy(provider_override=None):
     provider, token = get_llm_configuration()
+    if provider_override:
+        provider = provider_override
 
     return LLMExtractionStrategy(
         llm_config=LLMConfig(provider=provider, api_token=token),
@@ -311,52 +326,82 @@ def call_gemini(messages, response_format=None):
     max_attempts = positive_env_int("GEMINI_MAX_ATTEMPTS", 3)
     base_delay = positive_env_int("GEMINI_RETRY_BASE_SECONDS", 2)
 
-    for attempt in range(1, max_attempts + 1):
-        try:
-            kwargs = {
-                "model": provider,
-                "api_key": api_key,
-                "messages": messages,
-                "temperature": 0,
-            }
-            if response_format:
-                kwargs["response_format"] = response_format
+    model_candidates = [provider]
+    if provider.startswith("gemini/"):
+        for fallback in (
+            "gemini/gemini-3.8-flash",
+            "gemini/gemini-2.5-flash",
+        ):
+            if fallback not in model_candidates:
+                model_candidates.append(fallback)
 
-            response = completion(**kwargs)
-            content = response.choices[0].message.content
-            if not content:
-                raise ValueError("Gemini a retourné une réponse vide.")
-            return content
-        except Exception as exc:
-            status = getattr(exc, "status_code", None)
-            text = str(exc).lower()
-            transient = (
-                status == 429
-                or isinstance(status, int) and 500 <= status <= 599
-                or "429" in text
-                or "too many requests" in text
-                or "temporar" in text
-                or "rate limit" in text
-                or "server error" in text
-            )
+    for model_name in model_candidates:
+        for attempt in range(1, max_attempts + 1):
+            try:
+                kwargs = {
+                    "model": model_name,
+                    "api_key": api_key,
+                    "messages": messages,
+                    "temperature": 0,
+                }
+                if response_format:
+                    kwargs["response_format"] = response_format
 
-            if not transient or attempt == max_attempts:
-                logger.exception(
-                    "Erreur Gemini permanente ou nombre maximal de tentatives atteint "
-                    "(tentative %d/%d)",
+                response = completion(**kwargs)
+                content = response.choices[0].message.content
+                if not content:
+                    raise ValueError("Gemini a retourné une réponse vide.")
+                if model_name != provider:
+                    logger.warning(
+                        "Modèle de repli utilisé : %s",
+                        model_name,
+                    )
+                return content
+            except Exception as exc:
+                status = getattr(exc, "status_code", None)
+                text = str(exc).lower()
+                is_not_found = (
+                    status == 404
+                    or "404" in text
+                    or "model not found" in text
+                    or "not found" in text
+                )
+                transient = (
+                    status == 429
+                    or isinstance(status, int) and 500 <= status <= 599
+                    or "429" in text
+                    or "too many requests" in text
+                    or "temporar" in text
+                    or "rate limit" in text
+                    or "server error" in text
+                )
+
+                if is_not_found:
+                    logger.warning(
+                        "Modèle Gemini indisponible : %s",
+                        model_name,
+                    )
+                    break
+
+                if not transient or attempt == max_attempts:
+                    logger.exception(
+                        "Erreur Gemini permanente ou nombre maximal de tentatives atteint "
+                        "(tentative %d/%d)",
+                        attempt,
+                        max_attempts,
+                    )
+                    raise
+
+                delay = base_delay * (2 ** (attempt - 1))
+                logger.warning(
+                    "Erreur Gemini temporaire (tentative %d/%d) : nouvelle tentative dans %ds",
                     attempt,
                     max_attempts,
+                    delay,
                 )
-                raise
+                time.sleep(delay)
 
-            delay = base_delay * (2 ** (attempt - 1))
-            logger.warning(
-                "Erreur Gemini temporaire (tentative %d/%d) : nouvelle tentative dans %ds",
-                attempt,
-                max_attempts,
-                delay,
-            )
-            time.sleep(delay)
+    raise RuntimeError("Aucun modèle Gemini compatible n'a été accessible.")
 
 
 def ocr_pdf_url(url, max_pages=20):
@@ -518,68 +563,106 @@ async def discover_documents(html_crawler):
 async def extract_from_url(crawler, url, is_pdf=False):
     max_attempts = positive_env_int("GEMINI_MAX_ATTEMPTS", 3)
     base_delay = positive_env_int("GEMINI_RETRY_BASE_SECONDS", 2)
+    provider, _ = get_llm_configuration()
+    model_candidates = [provider]
+    if provider.startswith("gemini/"):
+        for fallback in (
+            "gemini/gemini-3.8-flash",
+            "gemini/gemini-2.5-flash",
+        ):
+            if fallback not in model_candidates:
+                model_candidates.append(fallback)
 
-    for attempt in range(1, max_attempts + 1):
-        try:
-            strategy = make_strategy()
-            args = {
-                "cache_mode": CacheMode.BYPASS,
-                "page_timeout": 60000,
-                "check_robots_txt": True,
-                "extraction_strategy": strategy,
-            }
-            if is_pdf:
-                args["scraping_strategy"] = PDFContentScrapingStrategy()
+    for model_name in model_candidates:
+        for attempt in range(1, max_attempts + 1):
+            try:
+                strategy = make_strategy(provider_override=model_name)
+                args = {
+                    "cache_mode": CacheMode.BYPASS,
+                    "page_timeout": 60000,
+                    "check_robots_txt": True,
+                    "extraction_strategy": strategy,
+                }
+                if is_pdf:
+                    args["scraping_strategy"] = PDFContentScrapingStrategy()
 
-            result = await crawler.arun(
-                url=url,
-                config=CrawlerRunConfig(**args),
-            )
-            if not result or not result.success:
-                error_text = (
-                    getattr(result, "error_message", "")
-                    or "aucun résultat reçu"
+                result = await crawler.arun(
+                    url=url,
+                    config=CrawlerRunConfig(**args),
                 )
-                transient = any(
-                    marker in error_text.lower()
-                    for marker in ("429", "rate limit", "temporar", "5xx", "server")
+                if not result or not result.success:
+                    error_text = (
+                        getattr(result, "error_message", "")
+                        or "aucun résultat reçu"
+                    )
+                    lower_error = error_text.lower()
+                    not_found = (
+                        "404" in lower_error
+                        or "model not found" in lower_error
+                        or "not found" in lower_error
+                    )
+                    transient = any(
+                        marker in lower_error
+                        for marker in (
+                            "429",
+                            "rate limit",
+                            "temporar",
+                            "5xx",
+                            "server",
+                        )
+                    )
+                    logger.warning(
+                        "Extraction échouée pour %s : %s",
+                        url,
+                        error_text,
+                    )
+                    if not_found:
+                        break
+                    if transient and attempt < max_attempts:
+                        delay = base_delay * (2 ** (attempt - 1))
+                        await asyncio.sleep(delay)
+                        continue
+                    return {}, ""
+
+                return parse_extraction(result), get_markdown(result)
+
+            except Exception as exc:
+                text = str(exc).lower()
+                not_found = (
+                    "404" in text
+                    or "model not found" in text
+                    or "not found" in text
                 )
-                logger.warning(
-                    "Extraction échouée pour %s : %s",
-                    url,
-                    error_text,
+                transient = (
+                    "429" in text
+                    or "rate limit" in text
+                    or "temporar" in text
+                    or "server error" in text
+                    or "5xx" in text
                 )
+                if not_found:
+                    logger.warning(
+                        "Modèle Gemini indisponible pour l’extraction : %s",
+                        model_name,
+                    )
+                    break
                 if transient and attempt < max_attempts:
                     delay = base_delay * (2 ** (attempt - 1))
+                    logger.warning(
+                        "Erreur Gemini temporaire sur %s : tentative %d/%d dans %ds",
+                        url,
+                        attempt,
+                        max_attempts,
+                        delay,
+                    )
                     await asyncio.sleep(delay)
                     continue
-                return {}, ""
 
-            return parse_extraction(result), get_markdown(result)
-
-        except Exception as exc:
-            text = str(exc).lower()
-            transient = (
-                "429" in text
-                or "rate limit" in text
-                or "temporar" in text
-                or "server error" in text
-                or "5xx" in text
-            )
-            if transient and attempt < max_attempts:
-                delay = base_delay * (2 ** (attempt - 1))
-                logger.warning(
-                    "Erreur Gemini temporaire sur %s : tentative %d/%d dans %ds",
+                logger.exception(
+                    "Erreur permanente ou définitive pendant l’extraction de %s",
                     url,
-                    attempt,
-                    max_attempts,
-                    delay,
                 )
-                await asyncio.sleep(delay)
-                continue
-
-            logger.exception("Erreur permanente ou définitive pendant l’extraction de %s", url)
-            return {}, ""
+                return {}, ""
 
     return {}, ""
 
