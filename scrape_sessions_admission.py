@@ -243,7 +243,12 @@ def normalize_llm_response(raw):
             or session.get("titre")
         )
         if not isinstance(nom, str) or not nom.strip():
-            logger.warning("Session ignorée : nomConcours absent")
+            logger.warning(
+                "Session ignorée : nomConcours absent. "
+                "Clés reçues : %s | Données reçues : %s",
+                list(session.keys()),
+                json.dumps(session, ensure_ascii=False)[:2000],
+            )
             continue
         session["nomConcours"] = nom.strip()
         valid_sessions.append(session)
