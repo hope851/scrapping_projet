@@ -237,10 +237,14 @@ def get_llm_configuration():
     gemini_key = os.getenv("GEMINI_API_KEY")
     openai_key = os.getenv("LLM_API_TOKEN") or os.getenv("OPENAI_API_KEY")
 
+    if gemini_key:
+        if provider.startswith("gemini/"):
+            return provider, gemini_key
+        logger.info("Utilisation de Gemini avec le modèle gemini/gemini-2.5-flash")
+        return "gemini/gemini-2.5-flash", gemini_key
+
     if provider:
         if provider.startswith("gemini/"):
-            if gemini_key:
-                return provider, gemini_key
             if openai_key:
                 return "openai/gpt-4o-mini", openai_key
         elif provider.startswith("openai/"):
