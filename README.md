@@ -25,6 +25,12 @@ existantes sont fusionnées avec les nouvelles ; les champs nouveaux non vides
 mettent à jour le document sans effacer les valeurs existantes par des valeurs
 vides.
 
+Pour les arrêtés MINESUP scannés, `scrape_sessions_admission.py` rend les pages
+en images avec PyMuPDF puis utilise Tesseract OCR en français et en anglais
+avant de relancer l’extraction structurée. Sur GitHub Actions, Tesseract est
+installé automatiquement avec les langues françaises. `MAX_PDF_OCR_PAGES`
+limite par défaut à 20 pages le traitement OCR de chaque PDF.
+
 ## Configuration sous Windows PowerShell
 
 Installe les dépendances dans l’environnement Python du projet :

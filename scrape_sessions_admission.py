@@ -4,7 +4,14 @@ import logging
 import os
 import re
 from datetime import date
+from io import BytesIO
 from urllib.parse import urljoin, urlsplit
+from urllib.request import urlopen
+
+import pymupdf as fitz
+import pytesseract
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
+from litellm import completion
 
 from bs4 import BeautifulSoup
 from crawl4ai import (
@@ -60,6 +67,7 @@ def positive_env_int(name, default):
 
 MAX_ARCHIVE_PAGES = positive_env_int("MAX_ARCHIVE_PAGES", 6)
 MAX_DOCUMENTS = positive_env_int("MAX_CONCOURS_DOCUMENTS", 100)
+MAX_PDF_OCR_PAGES = positive_env_int("MAX_PDF_OCR_PAGES", 20)
 
 
 class SessionAdmission(BaseModel):
@@ -181,7 +189,22 @@ def parse_extraction(result):
 
 
 def evidence_found(evidence, source_text):
-    return bool(evidence) and norm(evidence) in norm(source_text)
+    if not evidence or not source_text:
+        return False
+
+    evidence_normalized = norm(evidence)
+    source_normalized = norm(source_text)
+    if evidence_normalized in source_normalized:
+        return True
+
+    evidence_words = evidence_normalized.split()
+    if len(evidence_words) < 4:
+        return False
+
+    # Les PDFs scannés peuvent produire quelques erreurs OCR. Une preuve
+    # suffisamment longue est acceptée si au moins 70 % de ses mots sont présents.
+    matched = sum(1 for word in evidence_words if word in source_normalized)
+    return matched / len(evidence_words) >= 0.70
 
 
 def make_strategy():
@@ -203,6 +226,84 @@ def make_strategy():
         chunk_token_threshold=6000,
         extra_args={"temperature": 0},
     )
+
+
+def ocr_pdf_url(url, max_pages=20):
+    try:
+        with urlopen(url, timeout=60000) as response:
+            pdf_bytes = response.read()
+    except Exception:
+        logger.exception("Téléchargement OCR impossible pour %s", url)
+        return ""
+
+    try:
+        document = fitz.open(stream=pdf_bytes, filetype="pdf")
+    except Exception:
+        logger.exception("PDF illisible ou invalide : %s", url)
+        return ""
+
+    text_parts = []
+    for page_number in range(min(document.page_count, max_pages)):
+        page = document.load_page(page_number)
+        pixmap = page.get_pixmap(matrix=fitz.Matrix(2.5, 2.5), alpha=False)
+        image = Image.open(BytesIO(pixmap.tobytes("png")))
+        image = ImageOps.grayscale(image)
+        image = ImageOps.autocontrast(image)
+        image = ImageEnhance.Contrast(image).enhance(1.5)
+        image = image.filter(ImageFilter.MedianFilter(size=3))
+
+        page_text = pytesseract.image_to_string(
+            image,
+            lang="fra+eng",
+            config="--psm 6",
+        )
+        if page_text.strip():
+            text_parts.append(page_text)
+
+    document.close()
+    return "\n".join(text_parts).strip()
+
+
+def extract_sessions_from_text(source_text, source_url):
+    if not source_text:
+        return {}
+
+    provider = os.getenv("LLM_PROVIDER", "openai/gpt-4o-mini")
+    token = os.getenv("LLM_API_TOKEN") or os.getenv("OPENAI_API_KEY")
+    if not token:
+        raise RuntimeError(
+            "Définis OPENAI_API_KEY ou LLM_API_TOKEN pour l’extraction."
+        )
+
+    model = provider.split("/", 1)[1] if "/" in provider else provider
+    prompt = (
+        INSTRUCTION
+        + "\n\nVoici le texte OCR du document. "
+        "Retourne uniquement un objet JSON valide correspondant au schéma. "
+        "Ne complète aucune valeur absente.\n\n"
+        + source_text[:120000]
+    )
+
+    try:
+        response = completion(
+            model=model,
+            api_key=token,
+            messages=[
+                {"role": "system", "content": json.dumps(SCHEMA)},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0,
+            response_format={"type": "json_object"},
+        )
+        raw = response.choices[0].message.content
+        parsed = json.loads(raw)
+        return SessionsAdmission.model_validate(parsed).model_dump()
+    except Exception:
+        logger.exception(
+            "Extraction LLM impossible après OCR du document %s",
+            source_url,
+        )
+        return {}
 
 
 def is_admission_source(url):
@@ -502,7 +603,19 @@ async def collect():
                     sessions = data.get("sessions", [])
 
                     if not isinstance(sessions, list) or not sessions:
-                        notes.append(f"PDF non extrait : {pdf_url}")
+                        logger.info("Fallback OCR démarré pour %s", pdf_url)
+                        text = ocr_pdf_url(
+                            pdf_url,
+                            max_pages=MAX_PDF_OCR_PAGES,
+                        )
+                        if not text:
+                            notes.append(f"PDF non extrait : {pdf_url}")
+                            continue
+                        data = extract_sessions_from_text(text, pdf_url)
+                        sessions = data.get("sessions", [])
+
+                    if not isinstance(sessions, list) or not sessions:
+                        notes.append(f"PDF sans session exploitable : {pdf_url}")
                         continue
 
                     source_urls.append(pdf_url)
