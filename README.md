@@ -11,6 +11,12 @@ ou modifier des fichiers JSON :
 | `scrape_sessions_admission.py` | `sessions_admission` |
 | `scrape_tutelles.py` | `tutelles` |
 
+La collection des concours peut être remplacée par la variable
+`CONCOURS_COLLECTION` si l’interface Next.js utilise un autre nom. La valeur
+par défaut reste `sessions_admission`. Les documents y sont enregistrés avec
+`reviewStatus: "PENDING_ADMIN_REVIEW"` et leurs champs administrables sont
+placés dans `formData`.
+
 Chaque résultat est enregistré comme document. Un `_id` déterministe empêche
 les doublons : les actualités utilisent leur URL normalisée, les EES leur nom
 et leur type, les sessions leur établissement, concours, programme et année

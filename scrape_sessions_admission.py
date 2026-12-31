@@ -21,6 +21,7 @@ from crawl4ai.processors.pdf import (
 )
 from mongo_store import make_document_id, store_records
 from record_utils import normalize_text, normalize_url
+from pydantic import BaseModel, ValidationError
 
 
 logging.basicConfig(
@@ -31,8 +32,13 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-COLLECTION = "sessions_admission"
+COLLECTION = os.getenv("CONCOURS_COLLECTION", "sessions_admission").strip() or "sessions_admission"
 ARCHIVE_URL = "https://www.minesup.gov.cm/index.php/category/concours/"
+ADMISSION_SOURCE_URLS = (
+    "https://www.minesup.gov.cm/index.php/category/concours/",
+    "https://udm.aed-cm.org/",
+    "https://uy1.uninet.cm/",
+)
 
 
 def positive_env_int(name, default):
@@ -56,6 +62,25 @@ MAX_ARCHIVE_PAGES = positive_env_int("MAX_ARCHIVE_PAGES", 6)
 MAX_DOCUMENTS = positive_env_int("MAX_CONCOURS_DOCUMENTS", 100)
 
 
+class SessionAdmission(BaseModel):
+    nomEes: str | None = None
+    nomConcours: str
+    programmeNom: str | None = None
+    dateOuverture: str | None = None
+    limiteDepot: str | None = None
+    dateExamEcrit: str | None = None
+    dateExamOral: str | None = None
+    diplomeRequis: str | None = None
+    adressExam: str | None = None
+    concoursBio: str | None = None
+    lienArrete: str | None = None
+    preuve: str
+
+
+class SessionsAdmission(BaseModel):
+    sessions: list[SessionAdmission]
+
+
 SCHEMA = {
     "title": "SessionsAdmission",
     "type": "object",
@@ -65,7 +90,7 @@ SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "nomEes": {"type": "string"},
+                    "nomEes": {"type": ["string", "null"]},
                     "nomConcours": {"type": "string"},
                     "programmeNom": {"type": ["string", "null"]},
                     "dateOuverture": {"type": ["string", "null"]},
@@ -75,6 +100,7 @@ SCHEMA = {
                     "diplomeRequis": {"type": ["string", "null"]},
                     "adressExam": {"type": ["string", "null"]},
                     "concoursBio": {"type": ["string", "null"]},
+                    "lienArrete": {"type": ["string", "null"]},
                     "preuve": {"type": "string"},
                 },
                 "required": [
@@ -88,6 +114,7 @@ SCHEMA = {
                     "diplomeRequis",
                     "adressExam",
                     "concoursBio",
+                    "lienArrete",
                     "preuve",
                 ],
             },
@@ -104,6 +131,8 @@ format YYYY-MM-DD uniquement si le document contient une date complète avec
 l'année ; sinon renvoie null. Donne le nom de l'établissement, le concours,
 le programme s'il est nommé, les dates, le diplôme requis, l'adresse d'examen,
 une brève description et une courte preuve textuelle.
+Lorsque l'annonce contient un lien vers un arrêté, une décision ou un avis
+au format PDF, renseigne lienArrete avec son URL absolue.
 """
 
 
@@ -144,7 +173,11 @@ def parse_extraction(result):
         logger.warning("Format d’extraction inattendu : un objet JSON était attendu")
         return {}
 
-    return parsed
+    try:
+        return SessionsAdmission.model_validate(parsed).model_dump()
+    except ValidationError as exc:
+        logger.warning("Réponse d’extraction invalide : %s", exc)
+        return {}
 
 
 def evidence_found(evidence, source_text):
@@ -172,9 +205,13 @@ def make_strategy():
     )
 
 
-def is_minesup(url):
+def is_admission_source(url):
     host = (urlsplit(url).hostname or "").lower()
-    return host.endswith("minesup.gov.cm")
+    return (
+        host.endswith("minesup.gov.cm")
+        or host.endswith("udm.aed-cm.org")
+        or host.endswith("uy1.uninet.cm")
+    )
 
 
 def is_pdf(url):
@@ -182,7 +219,7 @@ def is_pdf(url):
 
 
 async def discover_documents(html_crawler):
-    archive_queue = [ARCHIVE_URL]
+    archive_queue = list(ADMISSION_SOURCE_URLS)
     visited_archives = set()
     articles = []
     pdfs = []
@@ -229,7 +266,7 @@ async def discover_documents(html_crawler):
                 anchor.get("href", ""),
             ).split("#", 1)[0]
 
-            if not is_minesup(target):
+            if not is_admission_source(target):
                 continue
 
             if is_pdf(target):
@@ -248,7 +285,7 @@ async def discover_documents(html_crawler):
                 archive_url,
                 anchor.get("href", ""),
             ).split("#", 1)[0]
-            if is_minesup(target) and not is_pdf(target):
+            if is_admission_source(target) and not is_pdf(target):
                 articles.append(target)
 
     return list(dict.fromkeys(articles)), list(dict.fromkeys(pdfs))
@@ -307,35 +344,73 @@ def make_record(row, url, evidence):
     oral = iso_date(row.get("dateExamOral"))
 
     ees_name = (row.get("nomEes") or "").strip() or None
-    review = []
+    concours_name = (row.get("nomConcours") or "").strip()
+    programme_name = (row.get("programmeNom") or "").strip() or None
+    diplome = (row.get("diplomeRequis") or "").strip() or None
+    lien_source = str(row.get("lienArrete") or "").strip()
+    lien_arrete = (
+        normalize_url(urljoin(url, lien_source))
+        if lien_source
+        else None
+    )
+
+    missing = []
+    warnings = []
 
     if not ees_name:
-        review.append("Établissement à identifier")
+        missing.append("eesNameCandidate")
     if not opening:
-        review.append("Date d’ouverture absente ou incomplète dans la source")
+        warnings.append("Date d’ouverture absente ou incomplète dans la source")
     if not deadline:
-        review.append("Date limite absente ou incomplète dans la source")
-    if not (row.get("diplomeRequis") or "").strip():
-        review.append("Diplôme requis à vérifier")
+        missing.append("date_limite_depot")
+    if not diplome:
+        missing.append("diplome_requis")
+    if not lien_arrete:
+        warnings.append("Lien vers l’arrêté ou l’avis officiel à vérifier")
 
     return {
+        "reviewStatus": "PENDING_ADMIN_REVIEW",
+        "formData": {
+            "titre_concours": concours_name,
+            "eesNameCandidate": ees_name,
+            "date_limite_depot": deadline,
+            "date_concours": written or oral,
+            "diplome_requis": diplome,
+            "lien_arrete": lien_arrete,
+            "concoursBio": row.get("concoursBio"),
+            "programmeNameCandidate": programme_name,
+            "adressExam": row.get("adressExam"),
+        },
+        "relationsToResolve": {
+            "eesId": None,
+            "eesNameCandidate": ees_name,
+            "programmeId": None,
+            "programmeNameCandidate": programme_name,
+        },
+        "source": {
+            "url": url,
+            "evidence": evidence,
+            "lienArrete": lien_arrete,
+        },
+        "missingRequiredFields": missing,
+        "warnings": warnings,
         "id": None,
-        "nomConcours": (row.get("nomConcours") or "").strip(),
+        "nomConcours": concours_name,
         "etat": None,
         "concoursBio": row.get("concoursBio"),
         "dateOuverture": opening,
         "limiteDepot": deadline,
         "dateExamEcrit": written,
         "dateExamOral": oral,
-        "diplomeRequis": (row.get("diplomeRequis") or "").strip() or None,
+        "diplomeRequis": diplome,
         "adressExam": row.get("adressExam"),
         "eesId": None,
         "programmeId": None,
         "eesNameSource": ees_name,
-        "programmeNameSource": row.get("programmeNom"),
+        "programmeNameSource": programme_name,
         "sourceUrl": url,
         "sourceEvidence": evidence,
-        "adminReviewNeeded": review,
+        "adminReviewNeeded": missing + warnings,
     }
 
 
@@ -385,7 +460,7 @@ async def collect():
                         article_url,
                         anchor.get("href", ""),
                     ).split("#", 1)[0]
-                    if is_minesup(target) and is_pdf(target):
+                    if is_admission_source(target) and is_pdf(target):
                         pdf_urls.append(target)
 
                 data, text = await extract_from_url(
