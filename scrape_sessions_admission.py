@@ -113,18 +113,7 @@ SCHEMA = {
                     "preuve": {"type": "string"},
                 },
                 "required": [
-                    "nomEes",
                     "nomConcours",
-                    "programmeNom",
-                    "dateOuverture",
-                    "limiteDepot",
-                    "dateExamEcrit",
-                    "dateExamOral",
-                    "diplomeRequis",
-                    "adressExam",
-                    "concoursBio",
-                    "lienArrete",
-                    "preuve",
                 ],
             },
         }
@@ -161,8 +150,7 @@ def get_markdown(result):
     )
 
 
-def parse_extraction(result):
-    raw = result.extracted_content or "{}"
+def normalize_llm_response(raw):
     if isinstance(raw, (dict, list)):
         parsed = raw
     else:
@@ -195,6 +183,10 @@ def parse_extraction(result):
         logger.warning("La réponse d’extraction ne contient pas de JSON valide")
         return {}
 
+    if isinstance(parsed, dict) and parsed.get("error"):
+        logger.error("Erreur renvoyée par le fournisseur LLM : %s", parsed)
+        return {}
+
     if isinstance(parsed, list):
         parsed = {"sessions": parsed}
     elif isinstance(parsed, dict) and "sessions" not in parsed:
@@ -206,11 +198,35 @@ def parse_extraction(result):
         elif isinstance(parsed.get("data"), list):
             parsed = {"sessions": parsed["data"]}
 
+    sessions = parsed.get("sessions") if isinstance(parsed, dict) else None
+    if not isinstance(sessions, list):
+        logger.warning("Le champ sessions n’est pas une liste")
+        return {}
+
+    valid_sessions = []
+    for session in sessions:
+        if not isinstance(session, dict):
+            continue
+        nom = session.get("nomConcours")
+        if not isinstance(nom, str) or not nom.strip():
+            logger.warning("Session ignorée : nomConcours absent")
+            continue
+        valid_sessions.append(session)
+
+    if not valid_sessions:
+        return {"sessions": []}
+
+    parsed["sessions"] = valid_sessions
     try:
         return SessionsAdmission.model_validate(parsed).model_dump()
     except ValidationError as exc:
-        logger.warning("Réponse d’extraction invalide : %s", exc)
+        logger.warning("Validation Pydantic impossible : %s", exc)
         return {}
+
+
+def parse_extraction(result):
+    raw = result.extracted_content or "{}"
+    return normalize_llm_response(raw)
 
 
 def evidence_found(evidence, source_text):
@@ -235,7 +251,21 @@ def evidence_found(evidence, source_text):
 def get_llm_configuration():
     provider = os.getenv("LLM_PROVIDER", "").strip()
     gemini_key = os.getenv("GEMINI_API_KEY")
-    openai_key = os.getenv("LLM_API_TOKEN") or os.getenv("OPENAI_API_KEY")
+    openai_key = None
+
+    for variable_name in ("LLM_API_TOKEN", "OPENAI_API_KEY"):
+        candidate = os.getenv(variable_name)
+        if not candidate:
+            continue
+        if candidate.startswith(("AIza", "AQ.")):
+            logger.warning(
+                "Une clé Google a été trouvée dans %s ; elle sera ignorée "
+                "pour OpenAI.",
+                variable_name,
+            )
+            continue
+        openai_key = candidate
+        break
 
     if gemini_key:
         if gemini_key.startswith("AQ."):
@@ -350,8 +380,7 @@ def extract_sessions_from_text(source_text, source_url):
             response_format={"type": "json_object"},
         )
         raw = response.choices[0].message.content
-        parsed = json.loads(raw)
-        return SessionsAdmission.model_validate(parsed).model_dump()
+        return normalize_llm_response(raw)
     except Exception:
         logger.exception(
             "Extraction LLM impossible après OCR du document %s",
