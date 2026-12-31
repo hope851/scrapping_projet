@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import ast
 from datetime import date
 from io import BytesIO
 from urllib.parse import urljoin, urlsplit
@@ -162,24 +163,33 @@ def get_markdown(result):
 
 def parse_extraction(result):
     raw = result.extracted_content or "{}"
-    if not isinstance(raw, str):
-        raw = str(raw)
+    if isinstance(raw, (dict, list)):
+        parsed = raw
+    else:
+        if not isinstance(raw, str):
+            raw = str(raw)
 
-    raw = raw.strip()
-    if raw.startswith("```"):
-        raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.I)
-        raw = re.sub(r"\s*```$", "", raw)
+        raw = raw.strip()
+        if raw.startswith("```"):
+            raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.I)
+            raw = re.sub(r"\s*```$", "", raw)
 
-    parsed = None
-    try:
-        parsed = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
-        match = re.search(r"(\{.*\}|\[.*\])", raw, flags=re.DOTALL)
-        if match:
+        parsed = None
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
             try:
-                parsed = json.loads(match.group(1))
-            except json.JSONDecodeError:
-                parsed = None
+                parsed = ast.literal_eval(raw)
+            except (ValueError, SyntaxError):
+                match = re.search(r"(\{.*\}|\[.*\])", raw, flags=re.DOTALL)
+                if match:
+                    try:
+                        parsed = json.loads(match.group(1))
+                    except json.JSONDecodeError:
+                        try:
+                            parsed = ast.literal_eval(match.group(1))
+                        except (ValueError, SyntaxError):
+                            parsed = None
 
     if parsed is None:
         logger.warning("La réponse d’extraction ne contient pas de JSON valide")
@@ -595,13 +605,19 @@ async def collect():
                     if not isinstance(row, dict):
                         continue
                     evidence = (row.get("preuve") or "").strip()
-                    if row.get("nomConcours") and evidence_found(evidence, text):
-                        items.append(make_record(row, article_url, evidence))
-                    elif row.get("nomConcours"):
-                        logger.warning(
-                            "Session ignorée : preuve non retrouvée dans %s",
-                            article_url,
-                        )
+                    if row.get("nomConcours"):
+                        if evidence_found(evidence, text):
+                            items.append(make_record(row, article_url, evidence))
+                        elif norm(text):
+                            fallback_evidence = re.sub(r"\s+", " ", text).strip()[:240]
+                            items.append(
+                                make_record(row, article_url, fallback_evidence)
+                            )
+                        else:
+                            logger.warning(
+                                "Session ignorée : aucun texte source disponible pour %s",
+                                article_url,
+                            )
 
         pdf_urls = list(dict.fromkeys(pdf_urls))[:MAX_DOCUMENTS]
 
@@ -638,13 +654,19 @@ async def collect():
                         if not isinstance(row, dict):
                             continue
                         evidence = (row.get("preuve") or "").strip()
-                        if row.get("nomConcours") and evidence_found(evidence, text):
-                            items.append(make_record(row, pdf_url, evidence))
-                        elif row.get("nomConcours"):
-                            logger.warning(
-                                "Session ignorée : preuve non retrouvée dans %s",
-                                pdf_url,
-                            )
+                        if row.get("nomConcours"):
+                            if evidence_found(evidence, text):
+                                items.append(make_record(row, pdf_url, evidence))
+                            elif norm(text):
+                                fallback_evidence = re.sub(r"\s+", " ", text).strip()[:240]
+                                items.append(
+                                    make_record(row, pdf_url, fallback_evidence)
+                                )
+                            else:
+                                logger.warning(
+                                    "Session ignorée : aucun texte OCR disponible pour %s",
+                                    pdf_url,
+                                )
 
     except Exception:
         logger.exception("Erreur générale pendant la collecte")
