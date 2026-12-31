@@ -32,7 +32,7 @@ installé automatiquement avec les langues françaises. `MAX_PDF_OCR_PAGES`
 limite par défaut à 20 pages le traitement OCR de chaque PDF.
 
 Le modèle d'extraction peut être configuré avec `LLM_PROVIDER`. Gemini est le
-fournisseur par défaut sur GitHub Actions (`gemini/gemini-2.5-flash`) lorsque
+fournisseur par défaut sur GitHub Actions (`gemini/gemini-3.5-flash-lite`) lorsque
 `GEMINI_API_KEY` est défini. Ajoute ce secret dans GitHub Actions. Aucun
 appel OpenAI n'est utilisé par `scrape_sessions_admission.py`.
 

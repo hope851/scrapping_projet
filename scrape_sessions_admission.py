@@ -274,7 +274,7 @@ def get_llm_configuration():
     gemini_key = os.getenv("GEMINI_API_KEY")
     provider = os.getenv(
         "LLM_PROVIDER",
-        "gemini/gemini-2.5-flash",
+        "gemini/gemini-3.5-flash-lite",
     ).strip()
 
     if not gemini_key:
@@ -284,7 +284,7 @@ def get_llm_configuration():
     if not provider.startswith(("gemini/", "vertex_ai/")):
         raise RuntimeError(
             f"LLM_PROVIDER invalide pour Gemini : {provider!r}. "
-            "Utilise gemini/gemini-2.5-flash ou vertex_ai/gemini-2.5-flash."
+            "Utilise gemini/gemini-3.5-flash-lite ou vertex_ai/gemini-3.5-flash-lite."
         )
 
     logger.info("Utilisation du modèle %s", provider)

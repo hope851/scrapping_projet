@@ -21,7 +21,7 @@ jobs:
       MONGODB_DATABASE: ${{ vars.MONGODB_DATABASE || 'balepahope_db_user' }}
       CONCOURS_COLLECTION: ${{ vars.CONCOURS_COLLECTION || 'sessions_admission' }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-      LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'gemini/gemini-2.5-flash' }}
+      LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'gemini/gemini-3.5-flash-lite' }}
       CRAWL4AI_HEADLESS: "true"
 
     steps:
